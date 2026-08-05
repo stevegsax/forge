@@ -169,7 +169,7 @@ never reaches task execution.
   `knowledge.approved_entries` view (non-vector columns + `search_tsv`);
   forge's `assemble_context` switches to a deterministic lexical+tag fused
   SQL read; forge's playbooks subsystem is deleted (D92) —
-  [T6.7](../../development-plans/tasks/T6.7-forge-consumption-playbooks-deletion.md).
+  [T6.7](../../development-plans/tasks/T6.7-forge-knowledge-consumption.md).
 
 ## 4. Major findings — forge/platform
 

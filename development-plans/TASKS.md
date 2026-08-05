@@ -90,7 +90,8 @@ Phase ordering is load-bearing: 1 → 2 → 3 → 4 → 5; Phase 6 is serialized
 - [ ] [T6.4 — IngestWorkflow + CurationWorkflow](tasks/T6.4-ingest-curation-workflows.md)
 - [ ] [T6.5 — Hybrid retrieval + feedback](tasks/T6.5-hybrid-retrieval-feedback.md)
 - [ ] [T6.6 — Eval suites A & C](tasks/T6.6-eval-suites-a-c.md)
-- [ ] [T6.7 — Forge consumption + playbooks deletion](tasks/T6.7-forge-consumption-playbooks-deletion.md)
+- [ ] [T6.8 — D92 amendment: re-split the knowledge phase](tasks/T6.8-d92-amendment-knowledge-phase-resplit.md) *(added 2026-08-02 by owner decision — unbundles D92's deletion half from its consumption half and reopens the consumption mechanism for adjudication; the deletion depends on nothing, so it lands ahead of T6.7 and unblocks T7.1/T7.3/T7.4/T7.5; 60 tasks total)*
+- [ ] [T6.7 — Forge consumption of pbook knowledge](tasks/T6.7-forge-knowledge-consumption.md) *(BLOCKED — consumption mechanism unruled, D105; re-scoped to consumption-only 2026-08-02, deletion moved to T6.8)*
 
 ### Phase 7 — Context engine (forge; parallel with Phase 6)
 
