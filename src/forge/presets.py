@@ -84,12 +84,12 @@ BATCH_FETCH_TIMEOUT = timedelta(minutes=5)
 # (T4.2 ST1); forge.models re-exports it for step_logic.child_timeout /
 # derive_execution_timeout.
 BATCH_WAIT_TIMEOUT = BATCH_WAIT_CEILING
-# Timer-loop poll cadence (T4.1, D88). Default 600s; floored at 300s in the loop
-# as defense in depth (the ``batch_poll_interval_seconds`` input fields also
-# validate ge=300). A batch is never done instantly, so the loop sleeps before
-# its first status poll.
-BATCH_POLL_INTERVAL = timedelta(seconds=600)
-BATCH_POLL_FLOOR = timedelta(seconds=300)
+# Timer-loop poll cadence (T4.1, D88; re-tuned 2026-08-04). Default 300s;
+# floored at 60s in the loop as defense in depth (the
+# ``batch_poll_interval_seconds`` input fields also validate ge=60). A batch is
+# never done instantly, so the loop sleeps before its first status poll.
+BATCH_POLL_INTERVAL = timedelta(seconds=300)
+BATCH_POLL_FLOOR = timedelta(seconds=60)
 
 
 # ---------------------------------------------------------------------------

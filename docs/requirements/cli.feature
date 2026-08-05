@@ -102,8 +102,8 @@ Feature: CLI Commands
 
   @standard @temporal @batch
   Scenario: Worker batch poll interval is configurable
-    When the user runs "forge worker --batch-poll-interval 300"
-    Then the batch poller runs every 300 seconds
+    When the user runs "forge worker --batch-poll-interval 600"
+    Then the batch poller runs every 600 seconds
 
   # --- forge status ---
 

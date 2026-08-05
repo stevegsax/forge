@@ -852,10 +852,10 @@ def _validate_model_provider(
 )
 @click.option(
     "--batch-poll-interval",
-    type=click.IntRange(min=300),
-    default=600,
+    type=click.IntRange(min=60),
+    default=300,
     show_default=True,
-    help="Seconds between batch status polls (min 300, D88). Batch mode only.",
+    help="Seconds between batch status polls (min 60, D88). Batch mode only.",
 )
 @click.option(
     "--domain",

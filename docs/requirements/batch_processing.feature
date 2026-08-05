@@ -65,15 +65,15 @@ Feature: Batch Processing
     Then it polls each job using the correct provider
 
   @standard
-  Scenario: Default poll interval is 600 seconds
+  Scenario: Default poll interval is 300 seconds
     When the worker starts with default settings
-    Then the batch poll interval is 600 seconds
+    Then the batch poll interval is 300 seconds
 
   @standard
   Scenario: Poll interval is configurable via CLI
-    Given the CLI flag "--batch-poll-interval" is set to 300
+    Given the CLI flag "--batch-poll-interval" is set to 600
     When the worker starts
-    Then the batch poll interval is 300 seconds
+    Then the batch poll interval is 600 seconds
 
   # --- Batch Status Mapping ---
 

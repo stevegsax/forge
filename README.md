@@ -160,7 +160,7 @@ The domain (`--domain`) supplies the validation baseline and these flags adjust 
 | Option | Default | Description |
 | -------- | --------- | ------------- |
 | `--sync/--no-sync` | `--no-sync` | Use synchronous Messages API (`--sync`) or batch mode (`--no-sync`, default) |
-| `--batch-poll-interval` | `600` | Seconds between batch status polls, min 300 (D88). Batch mode only |
+| `--batch-poll-interval` | `300` | Seconds between batch status polls, min 60 (D88). Batch mode only |
 | `--verbose` | off | Show detailed LLM stats and interactions |
 | `--log-messages` | off | Save full API request/response JSON to `messages/` in the worktree |
 

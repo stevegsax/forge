@@ -729,10 +729,10 @@ def _probe_error(message: str) -> NoReturn:
 @click.option(
     "--stale-after",
     "stale_after",
-    default=300,
+    default=750,
     show_default=True,
     type=click.IntRange(min=1),
-    help="Heartbeat age (seconds) past which the tracker is stale (2-3 of its 120s cycles).",
+    help="Heartbeat age (seconds) past which the tracker is stale (2.5 of its 300s cycles).",
 )
 def tracker_status_cmd(stale_after: int) -> None:
     """Health probe for the stateless OCR batch tracker (direct DB read; no Temporal).

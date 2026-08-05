@@ -194,7 +194,7 @@ Three labels are disabled today: `com.saxcapital.pbook-worker` (deliberate, pend
 
 ## The OCR tracker
 
-The ocr worker installs and reconciles the `ocr-batch-tracker` Temporal Schedule at startup — one `OcrBatchTrackerWorkflow` run every 120s, `overlap=SKIP`, each run bounded by a 5-minute execution timeout — **before** it serves work, and aborts startup if it cannot. Without the Schedule the store children never receive their status hints, so the worker would be unable to finish a batch (T4.4).
+The ocr worker installs and reconciles the `ocr-batch-tracker` Temporal Schedule at startup — one `OcrBatchTrackerWorkflow` run every 300s, `overlap=SKIP`, each run bounded by a 5-minute execution timeout (the timeout equals the interval, so a wedged run blanks at most one cycle) — **before** it serves work, and aborts startup if it cannot. Without the Schedule the store children never receive their status hints, so the worker would be unable to finish a batch (T4.4).
 
 ```bash
 temporal schedule list --address 127.0.0.1:7236 --namespace forge-dev
@@ -210,7 +210,7 @@ temporal schedule list --address 127.0.0.1:7243 --namespace forge-prod
 | 2 | stale or never-ran **with** live jobs waiting — work is queued but the tracker is not completing cycles; check the worker and the Mistral API |
 | 3 | probe error (`FORGE_DB_URL` unset/invalid, or the store unreachable) — prints `status: error`, reason on stderr; never collides with the verdict codes |
 
-Staleness threshold: `--stale-after` seconds, default 300 (2–3 tracker cycles). Like every command it needs a declared environment — `ocr tracker-status --env dev`, or `deploy/prod-ocr tracker-status` for production.
+Staleness threshold: `--stale-after` seconds, default 750 — 2.5 of the 300s tracker cycles, so a single missed sweep does not read as stale. Like every command it needs a declared environment — `ocr tracker-status --env dev`, or `deploy/prod-ocr tracker-status` for production.
 
 ## Scaling
 

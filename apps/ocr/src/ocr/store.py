@@ -146,7 +146,7 @@ class OcrJobStatus(Base):
 class OcrTrackerHeartbeat(Base):
     """Single-row liveness/telemetry marker for the stateless status tracker (T4.4).
 
-    The tracker workflow sweeps once every ~2 minutes; this row records the last
+    The tracker workflow sweeps once every ~5 minutes; this row records the last
     sweep so an operator can see the tracker is alive. It is a singleton — always
     ``id == 1`` — upserted each cycle: ``last_run_at``/``live_jobs``/``hints_sent``
     are overwritten with the current cycle's values and ``cycles_total`` is

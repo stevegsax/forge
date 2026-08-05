@@ -974,11 +974,11 @@ class ForgeTaskInput(BaseModel):
         description="Save full API request/response JSON to messages/ in the worktree.",
     )
     batch_poll_interval_seconds: int = Field(
-        default=600,
-        ge=300,
+        default=300,
+        ge=60,
         description=(
             "Seconds between batch status polls in the timer-loop transport (D88: "
-            "configurable, never below 300 to protect the provider batch API)."
+            "configurable, never below 60 to protect the provider batch API)."
         ),
     )
 
@@ -1129,8 +1129,8 @@ class SubTaskInput(BaseModel):
     )
     log_messages: bool = False
     batch_poll_interval_seconds: int = Field(
-        default=600,
-        ge=300,
+        default=300,
+        ge=60,
         description=(
             "Seconds between batch status polls (D88); inherited from the parent workflow."
         ),

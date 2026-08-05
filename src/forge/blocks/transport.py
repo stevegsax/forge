@@ -98,7 +98,7 @@ async def batch_submit_and_wait(
     recipient of its own result.
     """
     # Defense in depth: floor the poll interval (the input models also validate
-    # ge=300). Never poll a provider batch API faster than every five minutes.
+    # ge=60). Never poll a provider batch API faster than once a minute.
     poll_interval = max(poll_interval, BATCH_POLL_FLOOR)
     request_id = str(workflow.uuid4())
     submit_result: BatchSubmitResult = await workflow.execute_activity(

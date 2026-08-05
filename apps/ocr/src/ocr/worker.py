@@ -64,12 +64,18 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # The stateless status tracker (T4.4) is driven by a Temporal Schedule, not an
-# in-workflow timer: one short ``OcrBatchTrackerWorkflow`` run every two minutes.
+# in-workflow timer: one short ``OcrBatchTrackerWorkflow`` run every five minutes
+# (300s; re-tuned from 120s on 2026-08-04 to halve the provider list-endpoint
+# traffic — completion latency, not throughput, is what the cadence costs).
 # overlap=SKIP plus the execution-timeout backstop guard against a wedged run
-# starving later cycles — a run that hangs skips at most two cycles before its
-# 5-minute timeout frees the slot for the next fire.
+# starving later cycles: the timeout now *equals* the interval, so a hung run
+# occupies its own slot and blanks at most the one fire due as its 5-minute
+# ceiling expires — bounded skipping, and the store children wait against the 25h
+# batch ceiling, which absorbs a lost cycle with room to spare. The 5-minute
+# timeout stays a backstop rather than a live constraint: a healthy run is one
+# Mistral list call (120s activity timeout) plus a single-row heartbeat upsert.
 _TRACKER_SCHEDULE_ID: Final = "ocr-batch-tracker"
-_TRACKER_INTERVAL: Final = timedelta(seconds=120)
+_TRACKER_INTERVAL: Final = timedelta(seconds=300)
 _TRACKER_EXECUTION_TIMEOUT: Final = timedelta(minutes=5)
 
 
