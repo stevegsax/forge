@@ -78,6 +78,15 @@ _TRACKER_SCHEDULE_ID: Final = "ocr-batch-tracker"
 _TRACKER_INTERVAL: Final = timedelta(seconds=300)
 _TRACKER_EXECUTION_TIMEOUT: Final = timedelta(minutes=5)
 
+# How many activities this worker accepts from Temporal at once — and, because
+# the scaffold sizes the activity thread pool from it, how many can execute at
+# once. Above the shared default of 8 (owner figure, 2026-09-14) because OCR's
+# activities are I/O-bound and spawn no subprocesses: twenty threads parked on
+# a cloud-mount read or an S3 round trip cost memory, not CPU, and each one
+# waiting is a workflow-task slot not lost. Raising this raises the pool with
+# it; the two cannot drift apart.
+_MAX_CONCURRENT_ACTIVITIES: Final = 20
+
 
 def _verify_store_schema(url: str) -> None:
     """Verify the OCR chain against this code's head, or refuse to start.
@@ -291,5 +300,6 @@ async def run_worker(address: str | None = None, *, identity: str | None = None)
         task_queue=OCR_TASK_QUEUE,
         workflows=workflows(),
         activities=activity_methods(store),
+        max_concurrent_activities=_MAX_CONCURRENT_ACTIVITIES,
         graceful_shutdown_timeout=timedelta(minutes=5),
     )

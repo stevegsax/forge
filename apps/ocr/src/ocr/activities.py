@@ -995,7 +995,7 @@ class OcrStoreActivities:
         self._mistral = mistral
 
     @activity.defn
-    async def read_and_store_file_content(self, input: OcrReadStoreInput) -> FileContentRef:
+    def read_and_store_file_content(self, input: OcrReadStoreInput) -> FileContentRef:
         """Activity: read a file and store its bytes (S3-backed), linked to its document."""
         logger.info(
             "Reading and storing file: %s (document_id=%s)", input.file_path, input.document_id
@@ -1008,7 +1008,7 @@ class OcrStoreActivities:
         )
 
     @activity.defn
-    async def split_file_into_chunks(self, input: OcrSplitInput) -> SplitResult:
+    def split_file_into_chunks(self, input: OcrSplitInput) -> SplitResult:
         """Activity: split a stored file into OCR chunks."""
         return execute_split_file_into_chunks(
             content_id=input.content_id,
@@ -1019,7 +1019,7 @@ class OcrStoreActivities:
         )
 
     @activity.defn
-    async def build_ocr_request_blob(self, input: OcrBuildRequestInput) -> OcrBatchRequestRef:
+    def build_ocr_request_blob(self, input: OcrBuildRequestInput) -> OcrBatchRequestRef:
         """Activity: build the /v1/ocr request and stash it to S3; mint request_id."""
         return execute_build_request_blob(
             content_id=input.content_id,
@@ -1030,7 +1030,7 @@ class OcrStoreActivities:
         )
 
     @activity.defn
-    async def delete_file_content_blob(self, content_id: str) -> None:
+    def delete_file_content_blob(self, content_id: str) -> None:
         """Activity: delete a stored file-content blob (DB row + S3 object)."""
         from ocr.store import delete_file_content
 
@@ -1082,7 +1082,7 @@ class OcrStoreActivities:
         )
 
     @activity.defn
-    async def upsert_ocr_status(self, input: OcrStatusUpsertInput) -> None:
+    def upsert_ocr_status(self, input: OcrStatusUpsertInput) -> None:
         """Activity: upsert the OCR processing-status row (single-writer)."""
         from ocr.store import upsert_ocr_job_status
 
@@ -1096,7 +1096,7 @@ class OcrStoreActivities:
         )
 
     @activity.defn
-    async def reassemble_ocr_chunks(self, input: OcrReassembleInput) -> OcrStoreResult:
+    def reassemble_ocr_chunks(self, input: OcrReassembleInput) -> OcrStoreResult:
         """Activity: combine OCR results from multiple chunks into one."""
         return execute_reassemble_ocr_chunks(
             document_id=input.document_id,
@@ -1107,7 +1107,7 @@ class OcrStoreActivities:
         )
 
     @activity.defn
-    async def export_ocr_document(self, input: OcrExportInput) -> OcrExportResult:
+    def export_ocr_document(self, input: OcrExportInput) -> OcrExportResult:
         """Activity: export OCR text and images to the filesystem."""
         return execute_export_ocr_document(
             document_id=input.document_id,
@@ -1117,12 +1117,12 @@ class OcrStoreActivities:
         )
 
     @activity.defn
-    async def check_ocr_duplicate(self, file_path: str) -> OcrDuplicateCheckResult:
+    def check_ocr_duplicate(self, file_path: str) -> OcrDuplicateCheckResult:
         """Activity: check if a file has already been successfully OCR'd."""
         return execute_check_ocr_duplicate(file_path, self._engine)
 
     @activity.defn
-    async def mark_ocr_for_removal(self, document_id: str) -> OcrMarkResult:
+    def mark_ocr_for_removal(self, document_id: str) -> OcrMarkResult:
         """Activity: set marked_for_removal=True on an OCR document.
 
         Also reports the document's retained source blob (owner directive
@@ -1137,7 +1137,7 @@ class OcrStoreActivities:
         )
 
     @activity.defn
-    async def clear_ocr_removal_mark(self, document_id: str) -> OcrMarkResult:
+    def clear_ocr_removal_mark(self, document_id: str) -> OcrMarkResult:
         """Activity: set marked_for_removal=False on an OCR document.
 
         Reports the retained source blob on the same terms as
@@ -1151,7 +1151,7 @@ class OcrStoreActivities:
         )
 
     @activity.defn
-    async def list_ocr_jobs(self, input: OcrListJobsInput) -> OcrListJobsResult:
+    def list_ocr_jobs(self, input: OcrListJobsInput) -> OcrListJobsResult:
         """Activity: list OCR submissions (status join)."""
         return execute_list_ocr_jobs(
             self._engine,
@@ -1160,7 +1160,7 @@ class OcrStoreActivities:
         )
 
     @activity.defn
-    async def list_live_ocr_jobs(self) -> list[TrackerLiveJob]:
+    def list_live_ocr_jobs(self) -> list[TrackerLiveJob]:
         """Activity: list the in-flight OCR submissions the tracker should sweep.
 
         Computes the age cutoff from the current time (the batch-wait ceiling plus
@@ -1185,7 +1185,7 @@ class OcrStoreActivities:
         return {batch_id: status.value for batch_id, status in statuses.items()}
 
     @activity.defn
-    async def record_tracker_heartbeat(self, input: TrackerHeartbeatInput) -> None:
+    def record_tracker_heartbeat(self, input: TrackerHeartbeatInput) -> None:
         """Activity: upsert the singleton tracker-heartbeat row (increments cycles_total)."""
         from ocr.store import record_tracker_heartbeat as _record
 

@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from sax_platform.temporal.worker import (
         DEFAULT_GRACEFUL_SHUTDOWN,
         DEFAULT_MAX_CONCURRENT_ACTIVITIES,
+        build_activity_executor,
         build_sandbox_runner,
         run_worker,
         worker_kwargs,
@@ -58,6 +59,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "DEFAULT_MAX_CONCURRENT_ACTIVITIES": (
         "sax_platform.temporal.worker",
         "DEFAULT_MAX_CONCURRENT_ACTIVITIES",
+    ),
+    "build_activity_executor": (
+        "sax_platform.temporal.worker",
+        "build_activity_executor",
     ),
     "build_sandbox_runner": ("sax_platform.temporal.worker", "build_sandbox_runner"),
     "run_worker": ("sax_platform.temporal.worker", "run_worker"),
@@ -92,6 +97,7 @@ __all__ = [
     "FixedInterval",
     "PollSchedule",
     "TemporalTLSConfigError",
+    "build_activity_executor",
     "build_sandbox_runner",
     "build_tls_config",
     "classify_llm_error",

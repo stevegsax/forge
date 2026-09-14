@@ -22,6 +22,7 @@ import asyncio
 import contextlib
 import logging
 import signal
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final
 
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 __all__ = [
     "DEFAULT_GRACEFUL_SHUTDOWN",
     "DEFAULT_MAX_CONCURRENT_ACTIVITIES",
+    "build_activity_executor",
     "build_sandbox_runner",
     "run_worker",
     "worker_kwargs",
@@ -79,6 +81,33 @@ def build_sandbox_runner(
     )
 
 
+def build_activity_executor(max_concurrent_activities: int) -> ThreadPoolExecutor:
+    """Build the thread pool that runs this worker's *sync* (plain ``def``) activities.
+
+    The Python SDK runs an ``async def`` activity on the worker's own event
+    loop — the same thread that must answer every workflow task inside the
+    10-second workflow-task timeout. An activity that does blocking I/O there
+    (a file read, a boto3 put, a query on a sync SQLAlchemy engine) holds that
+    thread for its whole duration, so a slow burst stalls workflow tasks
+    outright rather than merely slowing the run. A plain ``def`` activity runs
+    on this executor instead: the blocking call releases the GIL and the loop
+    thread stays free. Registering a sync activity without an executor is a
+    ``ValueError`` at ``Worker`` construction, so this is not optional once an
+    app converts one.
+
+    Sizing is the load-bearing part. ``max_concurrent_activities`` is how many
+    activities the worker accepts from Temporal at once; ``max_workers`` is how
+    many can actually execute. A pool smaller than the accept limit leaves
+    accepted activities queued inside the process while their ``start_to_close``
+    timers already run — a timeout with no work done. Deriving the pool size
+    from the accept limit here is what makes the two unable to disagree.
+    """
+    return ThreadPoolExecutor(
+        max_workers=max_concurrent_activities,
+        thread_name_prefix="activity",
+    )
+
+
 def worker_kwargs(
     *,
     task_queue: str,
@@ -87,12 +116,16 @@ def worker_kwargs(
     workflow_runner: SandboxedWorkflowRunner,
     max_concurrent_activities: int,
     graceful_shutdown_timeout: timedelta,
+    activity_executor: ThreadPoolExecutor,
 ) -> dict[str, Any]:
     """Pure: assemble the ``Worker(...)`` kwargs.
 
     Kept separate from ``run_worker`` so the shape (which fields are set, to
     what) is unit-testable without a live client, an event loop, or a real
-    Temporal connection.
+    Temporal connection. ``activity_executor`` is passed in rather than built
+    here so this stays pure — it mints no resource that would then have no
+    owner; ``run_worker`` builds it with :func:`build_activity_executor` and
+    shuts it down after the drain.
     """
     return {
         "task_queue": task_queue,
@@ -101,6 +134,7 @@ def worker_kwargs(
         "workflow_runner": workflow_runner,
         "max_concurrent_activities": max_concurrent_activities,
         "graceful_shutdown_timeout": graceful_shutdown_timeout,
+        "activity_executor": activity_executor,
     }
 
 
@@ -155,33 +189,54 @@ async def run_worker(
     """Build a ``Worker`` on ``client`` and run it until SIGINT/SIGTERM requests
     a graceful drain.
 
-    Owns exactly the ``Worker`` construction plus the signal-handled drain
-    loop (ported from ``forge.worker.run_worker``) — connecting to Temporal,
-    running DB migrations, registering schedules, and registering output
-    types stay app-specific and are the caller's job before invoking this.
+    Owns exactly the ``Worker`` construction, the activity thread pool, plus
+    the signal-handled drain loop (ported from ``forge.worker.run_worker``) —
+    connecting to Temporal, running DB migrations, registering schedules, and
+    registering output types stay app-specific and are the caller's job before
+    invoking this.
+
+    Every worker gets an ``activity_executor`` whether or not it has converted
+    any activity to a plain ``def``: an app with only ``async def`` activities
+    simply never submits to it (an unused ``ThreadPoolExecutor`` spawns no
+    threads — it creates them on first submit), and an app that converts one
+    needs it present or ``Worker`` construction raises. See
+    :func:`build_activity_executor` for why the pool is sized from
+    ``max_concurrent_activities``.
+
+    The pool is shut down in the ``finally``, after the drain, so an in-flight
+    sync activity is not abandoned mid-write. ``shutdown(wait=True)`` joins its
+    threads: a sync activity that ignores cancellation and blocks forever holds
+    up process exit — but so would the interpreter's own atexit join of the
+    same threads, so waiting here is where that shows up honestly rather than a
+    hazard this call introduces.
     """
     runner = build_sandbox_runner(passthrough_modules)
-    worker = Worker(
-        client,
-        **worker_kwargs(
-            task_queue=task_queue,
-            workflows=workflows,
-            activities=activities,
-            workflow_runner=runner,
-            max_concurrent_activities=max_concurrent_activities,
-            graceful_shutdown_timeout=graceful_shutdown_timeout,
-        ),
-    )
-
-    loop = asyncio.get_running_loop()
-    stop = asyncio.Event()
-    handled_signals = (signal.SIGTERM, signal.SIGINT)
-    for sig in handled_signals:
-        loop.add_signal_handler(sig, _request_shutdown, sig, stop, graceful_shutdown_timeout)
-
+    activity_executor = build_activity_executor(max_concurrent_activities)
     try:
-        await _run_until_shutdown(worker, stop)
-        logger.info("worker exited cleanly")
-    finally:
+        worker = Worker(
+            client,
+            **worker_kwargs(
+                task_queue=task_queue,
+                workflows=workflows,
+                activities=activities,
+                workflow_runner=runner,
+                max_concurrent_activities=max_concurrent_activities,
+                graceful_shutdown_timeout=graceful_shutdown_timeout,
+                activity_executor=activity_executor,
+            ),
+        )
+
+        loop = asyncio.get_running_loop()
+        stop = asyncio.Event()
+        handled_signals = (signal.SIGTERM, signal.SIGINT)
         for sig in handled_signals:
-            loop.remove_signal_handler(sig)
+            loop.add_signal_handler(sig, _request_shutdown, sig, stop, graceful_shutdown_timeout)
+
+        try:
+            await _run_until_shutdown(worker, stop)
+            logger.info("worker exited cleanly")
+        finally:
+            for sig in handled_signals:
+                loop.remove_signal_handler(sig)
+    finally:
+        activity_executor.shutdown(wait=True)

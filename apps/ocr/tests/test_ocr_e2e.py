@@ -41,6 +41,7 @@ from sax_platform.contracts.s3_blobs import S3Blobs
 from sax_platform.db import get_store_engine
 from sax_platform.ocr import MistralOcr, make_mistral_client
 from sax_platform.temporal.client import connect_temporal
+from sax_platform.temporal.worker import build_activity_executor
 from temporalio.worker import Worker
 
 from ocr.activities import OcrStoreActivities
@@ -53,6 +54,9 @@ from ocr.workflow_submit import OcrSubmitWorkflow
 FIXTURES_DIR = Path(__file__).parent / "fixtures" / "ocr"
 _DEFAULT_TIMEOUT = 1800
 _POLL_INTERVAL = 10
+# Sized like the real worker's pool (ocr.worker), just smaller: this harness
+# runs one document at a time.
+_E2E_MAX_CONCURRENT_ACTIVITIES = 4
 
 pytestmark = [
     pytest.mark.e2e,
@@ -104,43 +108,51 @@ async def _submit_and_await_stored(file_path: str, expected_words: list[str]) ->
     mistral = MistralOcr(make_mistral_client(os.environ["MISTRAL_API_KEY"]))
     store = OcrStoreActivities(engine, blobs, mistral)
 
-    async with Worker(
-        client,
-        task_queue=OCR_TASK_QUEUE,
-        workflows=ocr_workflows(),
-        activities=activity_methods(store),
-    ):
-        result = await client.execute_workflow(
-            OcrSubmitWorkflow.run,
-            OcrSubmitInput(file_path=file_path, skip_duplicate_detection=True),
-            id=f"e2e-ocr-submit-{Path(file_path).stem}-{int(time.time())}",
+    # Most OCR activities are plain ``def`` and run on a thread pool, so the
+    # executor is mandatory: ``Worker`` raises ValueError at construction for a
+    # sync activity registered without one. Production gets this from the
+    # platform scaffold (``sax_platform.temporal.worker.run_worker``); this test
+    # drives ``Worker`` directly, so it builds its own.
+    with build_activity_executor(_E2E_MAX_CONCURRENT_ACTIVITIES) as activity_executor:
+        async with Worker(
+            client,
             task_queue=OCR_TASK_QUEUE,
-        )
-        assert result.chunk_count >= 1
-        assert result.batch_refs, "submit returned no batch refs"
-        request_id = result.batch_refs[0].request_id
-        document_id = result.document_id
-
-        # The store child polls its own Mistral batch; poll the OCR-owned status
-        # projection until it reaches a terminal state (or we time out).
-        deadline = time.monotonic() + timeout
-        row = None
-        while time.monotonic() < deadline:
-            row = get_ocr_job_status(engine, request_id)
-            if row is not None and row["status"] in ("stored", "failed"):
-                break
-            await asyncio.sleep(_POLL_INTERVAL)
-
-        assert row is not None, f"no ocr_job_status row for request_id={request_id}"
-        assert row["status"] == "stored", f"terminal status was {row['status']}: {row}"
-
-        stored = get_ocr_result(engine, document_id)
-        assert stored is not None, f"no ocr_results row for document_id={document_id}"
-        text_lower = stored["text"].lower()
-        for word in expected_words:
-            assert word.lower() in text_lower, (
-                f"expected '{word}' not in extracted text: {stored['text']!r}"
+            workflows=ocr_workflows(),
+            activities=activity_methods(store),
+            max_concurrent_activities=_E2E_MAX_CONCURRENT_ACTIVITIES,
+            activity_executor=activity_executor,
+        ):
+            result = await client.execute_workflow(
+                OcrSubmitWorkflow.run,
+                OcrSubmitInput(file_path=file_path, skip_duplicate_detection=True),
+                id=f"e2e-ocr-submit-{Path(file_path).stem}-{int(time.time())}",
+                task_queue=OCR_TASK_QUEUE,
             )
+            assert result.chunk_count >= 1
+            assert result.batch_refs, "submit returned no batch refs"
+            request_id = result.batch_refs[0].request_id
+            document_id = result.document_id
+
+            # The store child polls its own Mistral batch; poll the OCR-owned
+            # status projection until it reaches a terminal state (or we time out).
+            deadline = time.monotonic() + timeout
+            row = None
+            while time.monotonic() < deadline:
+                row = get_ocr_job_status(engine, request_id)
+                if row is not None and row["status"] in ("stored", "failed"):
+                    break
+                await asyncio.sleep(_POLL_INTERVAL)
+
+            assert row is not None, f"no ocr_job_status row for request_id={request_id}"
+            assert row["status"] == "stored", f"terminal status was {row['status']}: {row}"
+
+            stored = get_ocr_result(engine, document_id)
+            assert stored is not None, f"no ocr_results row for document_id={document_id}"
+            text_lower = stored["text"].lower()
+            for word in expected_words:
+                assert word.lower() in text_lower, (
+                    f"expected '{word}' not in extracted text: {stored['text']!r}"
+                )
 
 
 class TestOcrBatchE2E:

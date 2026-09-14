@@ -148,6 +148,10 @@ class TestRunWorker:
         assert call.kwargs["workflows"] == worker_mod.workflows()
         assert call.kwargs["activities"] is activities_sentinel
         assert call.kwargs["graceful_shutdown_timeout"] == timedelta(minutes=5)
+        # OCR's activities are overwhelmingly blocking I/O run on the shared
+        # runner's thread pool (which is sized from this number), so the accept
+        # limit is raised well above the platform default of 8.
+        assert call.kwargs["max_concurrent_activities"] == 20
 
     @pytest.mark.asyncio
     async def test_address_argument_overrides_settings(self) -> None:

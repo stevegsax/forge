@@ -1678,7 +1678,7 @@ class TestListLiveOcrJobs:
         )
         _seed_batch_job(store_engine, request_id="r1", batch_id="batch-1", workflow_id="wf-1")
 
-        jobs = await store_activities.list_live_ocr_jobs()
+        jobs = store_activities.list_live_ocr_jobs()
 
         assert jobs == [TrackerLiveJob(request_id="r1", batch_id="batch-1", workflow_id="wf-1")]
 
@@ -1706,7 +1706,7 @@ class TestListLiveOcrJobs:
         )
 
         with caplog.at_level(logging.WARNING, logger="ocr.activities"):
-            jobs = await store_activities.list_live_ocr_jobs()
+            jobs = store_activities.list_live_ocr_jobs()
 
         assert [j.request_id for j in jobs] == ["r-ok"]
         assert "r-orphan" in caplog.text
@@ -1728,7 +1728,7 @@ class TestListLiveOcrJobs:
                 store_engine, request_id=rid, batch_id=f"b-{rid}", workflow_id=f"wf-{rid}"
             )
 
-        jobs = await store_activities.list_live_ocr_jobs()
+        jobs = store_activities.list_live_ocr_jobs()
 
         assert [j.request_id for j in jobs] == ["r-live"]
 
@@ -1758,7 +1758,7 @@ class TestListLiveOcrJobs:
         _seed_batch_job(store_engine, request_id="r-fresh", batch_id="b-fresh", workflow_id="wf-f")
         _seed_batch_job(store_engine, request_id="r-old", batch_id="b-old", workflow_id="wf-o")
 
-        jobs = await store_activities.list_live_ocr_jobs()
+        jobs = store_activities.list_live_ocr_jobs()
 
         assert [j.request_id for j in jobs] == ["r-fresh"]
 
@@ -1794,12 +1794,8 @@ class TestRecordTrackerHeartbeat:
     ) -> None:
         from ocr.store import OcrTrackerHeartbeat, get_tracker_heartbeat
 
-        await store_activities.record_tracker_heartbeat(
-            TrackerHeartbeatInput(live_jobs=3, hints_sent=2)
-        )
-        await store_activities.record_tracker_heartbeat(
-            TrackerHeartbeatInput(live_jobs=5, hints_sent=4)
-        )
+        store_activities.record_tracker_heartbeat(TrackerHeartbeatInput(live_jobs=3, hints_sent=2))
+        store_activities.record_tracker_heartbeat(TrackerHeartbeatInput(live_jobs=5, hints_sent=4))
 
         row = get_tracker_heartbeat(store_engine)
         assert row is not None
@@ -1834,7 +1830,7 @@ class TestActivityWrappers:
     ) -> None:
         path = tmp_path / "in.pdf"
         path.write_bytes(b"%PDF-1.4 bytes")
-        ref = await store_activities.read_and_store_file_content(
+        ref = store_activities.read_and_store_file_content(
             OcrReadStoreInput(file_path=str(path), document_id="wdoc-read")
         )
         assert ref.mime_type == "application/pdf"
@@ -1849,7 +1845,7 @@ class TestActivityWrappers:
             file_size_bytes=3,
             blobs=blobs,
         )
-        result = await store_activities.split_file_into_chunks(
+        result = store_activities.split_file_into_chunks(
             OcrSplitInput(content_id="split-me", mime_type="image/png", file_size_bytes=3)
         )
         assert len(result.chunks) == 1
@@ -1864,7 +1860,7 @@ class TestActivityWrappers:
             file_size_bytes=8,
             blobs=blobs,
         )
-        ref = await store_activities.build_ocr_request_blob(
+        ref = store_activities.build_ocr_request_blob(
             OcrBuildRequestInput(
                 content_id="blob-me",
                 mime_type="application/pdf",
@@ -1882,7 +1878,7 @@ class TestActivityWrappers:
             file_size_bytes=1,
             blobs=blobs,
         )
-        await store_activities.delete_file_content_blob("del-me")
+        store_activities.delete_file_content_blob("del-me")
         assert get_file_content(store_engine, "del-me", blobs) is None
 
     async def test_fetch_and_store_ocr_result(self, store_engine, blobs) -> None:
@@ -1902,7 +1898,7 @@ class TestActivityWrappers:
         assert get_ocr_result(store_engine, "wdoc-1") is not None
 
     async def test_upsert_ocr_status(self, store_activities, store_engine) -> None:
-        await store_activities.upsert_ocr_status(
+        store_activities.upsert_ocr_status(
             OcrStatusUpsertInput(
                 request_id="wr-2",
                 document_id="wdoc-2",
@@ -1925,7 +1921,7 @@ class TestActivityWrappers:
                 batch_id="b",
                 workflow_id="wf",
             )
-        result = await store_activities.reassemble_ocr_chunks(
+        result = store_activities.reassemble_ocr_chunks(
             OcrReassembleInput(
                 document_id="wcombined",
                 chunk_document_ids=["wchunk-1", "wchunk-2"],
@@ -1947,7 +1943,7 @@ class TestActivityWrappers:
             batch_id="b",
             workflow_id="wf",
         )
-        result = await store_activities.export_ocr_document(
+        result = store_activities.export_ocr_document(
             OcrExportInput(document_id="wexport", output_dir=str(tmp_path))
         )
         assert result.status == "exported"
@@ -1955,7 +1951,7 @@ class TestActivityWrappers:
     async def test_check_ocr_duplicate(self, store_activities, tmp_path) -> None:
         path = tmp_path / "check.pdf"
         path.write_bytes(b"content")
-        result = await store_activities.check_ocr_duplicate(str(path))
+        result = store_activities.check_ocr_duplicate(str(path))
         assert result.is_duplicate is False
 
     async def test_mark_and_clear_ocr_removal(self, store_activities, store_engine) -> None:
@@ -1970,11 +1966,11 @@ class TestActivityWrappers:
             batch_id="b",
             workflow_id="wf",
         )
-        marked = await store_activities.mark_ocr_for_removal("wmark")
+        marked = store_activities.mark_ocr_for_removal("wmark")
         assert marked.found is True
         assert get_ocr_result(store_engine, "wmark")["marked_for_removal"] is True
 
-        cleared = await store_activities.clear_ocr_removal_mark("wmark")
+        cleared = store_activities.clear_ocr_removal_mark("wmark")
         assert cleared.found is True
         assert get_ocr_result(store_engine, "wmark")["marked_for_removal"] is False
 
@@ -1989,7 +1985,7 @@ class TestActivityWrappers:
             file_path="/x.pdf",
             status="stored",
         )
-        result = await store_activities.list_ocr_jobs(OcrListJobsInput(limit=10, status_filter=""))
+        result = store_activities.list_ocr_jobs(OcrListJobsInput(limit=10, status_filter=""))
         assert result.total == 1
 
 
@@ -2033,7 +2029,7 @@ class TestMarkUnmarkSourceFields:
         assert expected is not None
 
         method = getattr(store_activities, method_name)
-        result = await method("d-mark")
+        result = method("d-mark")
 
         assert result.source_content_id == "src-mark"
         assert result.source_s3_key == expected.s3_key
@@ -2055,7 +2051,7 @@ class TestMarkUnmarkSourceFields:
         )
 
         method = getattr(store_activities, method_name)
-        result = await method("d-no-blob")
+        result = method("d-no-blob")
 
         assert result.source_content_id is None
         assert result.source_s3_key is None
@@ -2109,7 +2105,7 @@ class TestMarkUnmarkSourceFields:
         assert expected.s3_key != expected.content_id
 
         method = getattr(store_activities, method_name)
-        result = await method("d-distinct")
+        result = method("d-distinct")
 
         assert result.source_content_id == "src-distinct"
         assert result.source_s3_key == expected.s3_key
@@ -2143,7 +2139,7 @@ class TestMarkUnmarkSourceFields:
         )
 
         method = getattr(store_activities, method_name)
-        result = await method("d-parent-mark__chunk_0")
+        result = method("d-parent-mark__chunk_0")
 
         assert result.source_content_id == "src-parent-mark"
 
@@ -2166,7 +2162,7 @@ class TestMarkUnmarkSourceFields:
         )
 
         method = getattr(store_activities, method_name)
-        result = await method("d-orphan")
+        result = method("d-orphan")
 
         assert result.found is False
         assert result.source_content_id == "src-orphan"
