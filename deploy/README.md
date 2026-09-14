@@ -22,7 +22,7 @@ deploy/
 ├── launchd/        worker supervision: install.sh, run-worker.sh,
 │                   load-env.sh, plist template, envs/*.env.example
 ├── prod-deploy.sh  pin ~/repos-sax/forge-prod to a commit + restart (D103)
-├── prod-ocr        run one ocr CLI command against prod, from that checkout
+├── prod-ocr        run one ocr CLI command against prod on that checkout's code (uv --project; cwd preserved)
 ├── s3/             blob-bucket lifecycle policy (apply once with aws s3api)
 └── README.md
 ```

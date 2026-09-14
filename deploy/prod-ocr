@@ -13,12 +13,22 @@
 #   deploy/prod-ocr submit <file>
 #   PROD_ROOT=/elsewhere/forge-prod deploy/prod-ocr tracker-status
 #
-# It runs from $PROD_ROOT, not from the working tree. That is the point: the
-# CLI client then executes the same commit as the workers serving it (D103), so
-# a submit-side input model can never skew against the pinned workers — an edit
-# in the live tree plays no part in a production command. If the pinned checkout
-# is missing, this refuses rather than falling back to the live tree, because
-# production code comes only from `make prod-deploy REF=<ref>`.
+# It runs the code in $PROD_ROOT, not the working tree — `uv run --project
+# "$PROD_ROOT"` points uv at the pinned checkout's project and venv. That is the
+# point: the CLI client then executes the same commit as the workers serving it
+# (D103), so a submit-side input model can never skew against the pinned
+# workers — an edit in the live tree plays no part in a production command. If
+# the pinned checkout is missing, this refuses rather than falling back to the
+# live tree, because production code comes only from
+# `make prod-deploy REF=<ref>`.
+#
+# --project, not `cd $PROD_ROOT`: the caller's working directory is preserved,
+# so a relative path in the command (`submit ./scan.pdf`, `export
+# --output-dir=.`) means the directory the operator is standing in. It used to
+# mean $PROD_ROOT, which wrote stray files into the pinned checkout and left it
+# dirty — a state a prod worker refuses to start on (exit 78). The ocr CLI
+# makes such paths absolute before they enter a workflow input, so the worker
+# (whose own cwd is that checkout) receives the operator's directory.
 #
 # The environment comes from launchd/load-env.sh — the same loader run-worker.sh
 # and the nightly backup use — rather than `set -a; source prod.env`. The loader
@@ -67,7 +77,8 @@ commit="$(git -C "$PROD_ROOT" rev-parse --short HEAD)"
 # environment — FORGE_TEMPORAL_NAMESPACE is retired.
 print -u2 "prod-ocr: PRODUCTION (namespace forge-prod) — checkout $commit — ocr $*"
 
-cd "$PROD_ROOT"
-# --package is required: ocr is a workspace member but not a forge dependency, so
-# a bare `uv run` would prune it from the shared venv.
-exec uv run --package ocr ocr "$@"
+# --project runs the pinned checkout's project from wherever the operator is
+# standing (see the header): no `cd`, so relative path arguments keep their
+# meaning. --package is required: ocr is a workspace member but not a forge
+# dependency, so a bare `uv run` would prune it from the shared venv.
+exec uv run --project "$PROD_ROOT" --package ocr ocr "$@"

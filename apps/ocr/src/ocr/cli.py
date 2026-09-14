@@ -324,6 +324,32 @@ def format_migration_target(url: str) -> str:
     return f"alembic_version_ocr -> {target}"
 
 
+def client_absolute_path(value: str) -> str:
+    """Anchor an operator-supplied path to the *client's* working directory.
+
+    A filesystem path in a workflow input is read by the worker, in a different
+    process with a different working directory (under launchd, its own pinned
+    checkout). A relative path therefore lands wherever the worker happens to
+    be, not where the operator typed it — the mechanism by which
+    ``ocr export --output-dir=.`` wrote into ``~/repos-sax/forge-prod`` and made
+    that checkout dirty, which a prod worker refuses to start on (exit 78).
+    Making the path absolute *here*, while the operator's cwd is still in hand,
+    is the only place the ambiguity can be resolved correctly.
+
+    ``expanduser`` covers a leading ``~`` (click does not expand it); ``resolve``
+    anchors to the cwd and canonicalizes ``..`` and symlinks, and does not
+    require the path to exist.
+
+    An empty (or whitespace-only) *value* is returned unchanged: it is the
+    sentinel for "no path given" — ``--output-dir``'s default, which selects the
+    XDG export directory, and the empty ``submit`` argument the input model
+    rejects. Resolving it would silently turn either into the current directory.
+    """
+    if not value.strip():
+        return value
+    return str(Path(value).expanduser().resolve())
+
+
 # ---------------------------------------------------------------------------
 # Position-independent --env plumbing (the environment guard seam)
 # ---------------------------------------------------------------------------
@@ -557,11 +583,15 @@ def db_change_cmd(
 def submit_cmd(
     file_path: str, model: str, skip_duplicate_detection: bool, temporal_address: str | None
 ) -> None:
-    """Submit a document for OCR (starts the workflow; does not wait for it)."""
+    """Submit a document for OCR (starts the workflow; does not wait for it).
+
+    FILE_PATH is made absolute here, against the caller's working directory —
+    the worker that opens it runs elsewhere (see ``client_absolute_path``).
+    """
     from ocr.models import OcrSubmitInput
 
     wf_input = OcrSubmitInput(
-        file_path=file_path,
+        file_path=client_absolute_path(file_path),
         model_name=model,
         skip_duplicate_detection=skip_duplicate_detection,
     )
@@ -623,10 +653,16 @@ def list_cmd(limit: int, status_filter: str, temporal_address: str | None) -> No
     "override that is not that environment's server is refused.",
 )
 def export_cmd(document_id: str, output_dir: str, temporal_address: str | None) -> None:
-    """Export OCR text + images for a document to the filesystem."""
+    """Export OCR text + images for a document to the filesystem.
+
+    ``--output-dir`` is made absolute here, against the caller's working
+    directory — the worker that writes the files runs elsewhere (see
+    ``client_absolute_path``). An omitted value stays empty, which is what tells
+    the export activity to use the XDG default.
+    """
     from ocr.models import OcrExportInput
 
-    wf_input = OcrExportInput(document_id=document_id, output_dir=output_dir)
+    wf_input = OcrExportInput(document_id=document_id, output_dir=client_absolute_path(output_dir))
     try:
         result = asyncio.run(
             _start_and_wait(

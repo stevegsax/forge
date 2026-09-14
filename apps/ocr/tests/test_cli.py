@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
@@ -43,7 +44,6 @@ from ocr.models import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
-    from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -256,7 +256,7 @@ class TestSubmitCommand:
 
         call_args, call_kwargs = mock_start.call_args
         wf_input = call_args[0]
-        assert wf_input.file_path == "/tmp/doc.pdf"
+        assert wf_input.file_path == str(Path("/tmp/doc.pdf").resolve())
         assert wf_input.model_name == "mistral:mistral-ocr-latest"
         assert wf_input.skip_duplicate_detection is False
         assert call_kwargs["workflow_id"].startswith("ocr-submit-")
@@ -289,6 +289,45 @@ class TestSubmitCommand:
 
         assert result.exit_code == EXIT_INFRASTRUCTURE_ERROR
         assert "Error: Connection refused" in result.output
+
+    @pytest.mark.parametrize("relative_arg", ["doc.pdf", "./sub/doc.pdf", "sub/doc.pdf"])
+    def test_relative_file_path_is_made_absolute(
+        self,
+        cli_runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        relative_arg: str,
+    ) -> None:
+        # The worker resolves the path in its own working directory, not the
+        # operator's, so the CLI must resolve it before it ever reaches the
+        # workflow input.
+        monkeypatch.chdir(tmp_path)
+        with patch("ocr.cli._start_submit") as mock_start:
+            mock_start.side_effect = _async_result("ocr-submit-rel")
+            result = cli_runner.invoke(main, ["submit", relative_arg])
+
+        assert result.exit_code == 0
+        wf_input = mock_start.call_args[0][0]
+        # tmp_path itself may traverse a symlink on macOS (/tmp -> /private/tmp),
+        # so resolve the expectation the same way rather than string-concatenating.
+        assert wf_input.file_path == str((tmp_path / relative_arg).resolve())
+
+    def test_tilde_prefixed_file_path_is_expanded_and_resolved(
+        self,
+        cli_runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Point HOME at a temp dir so '~' expansion never touches the real
+        # invoking user's home directory.
+        monkeypatch.setenv("HOME", str(tmp_path))
+        with patch("ocr.cli._start_submit") as mock_start:
+            mock_start.side_effect = _async_result("ocr-submit-tilde")
+            result = cli_runner.invoke(main, ["submit", "~/doc.pdf"])
+
+        assert result.exit_code == 0
+        wf_input = mock_start.call_args[0][0]
+        assert wf_input.file_path == str(Path("~/doc.pdf").expanduser().resolve())
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +415,7 @@ class TestExportCommand:
 
         assert result.exit_code == 0
         wf_input = mock_start.call_args[0][1]
-        assert wf_input.output_dir == "/custom/out"
+        assert wf_input.output_dir == str(Path("/custom/out").resolve())
 
     def test_error_exits_with_infrastructure_code(self, cli_runner: CliRunner) -> None:
         with patch("ocr.cli._start_and_wait") as mock_start:
@@ -385,6 +424,57 @@ class TestExportCommand:
 
         assert result.exit_code == EXIT_INFRASTRUCTURE_ERROR
         assert "Error: not found" in result.output
+
+    @pytest.mark.parametrize("relative_arg", ["out", "./sub/out", "sub/out"])
+    def test_relative_output_dir_is_made_absolute(
+        self,
+        cli_runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        relative_arg: str,
+    ) -> None:
+        # Same rationale as submit: the worker, not the operator's shell, would
+        # otherwise resolve a relative --output-dir against its own cwd.
+        monkeypatch.chdir(tmp_path)
+        export_result = OcrExportResult(
+            document_id="doc-1",
+            export_dir="/data/export/doc-1",
+            markdown_path="/data/export/doc-1/doc.md",
+            image_count=0,
+        )
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(export_result)
+            result = cli_runner.invoke(main, ["export", "doc-1", "--output-dir", relative_arg])
+
+        assert result.exit_code == 0
+        wf_input = mock_start.call_args[0][1]
+        # tmp_path itself may traverse a symlink on macOS (/tmp -> /private/tmp),
+        # so resolve the expectation the same way rather than string-concatenating.
+        assert wf_input.output_dir == str((tmp_path / relative_arg).resolve())
+
+    def test_omitted_output_dir_stays_empty_not_cwd(
+        self,
+        cli_runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # R3: the empty string is the sentinel for "use the XDG default export
+        # directory" — it must not silently become the operator's cwd.
+        monkeypatch.chdir(tmp_path)
+        export_result = OcrExportResult(
+            document_id="doc-1",
+            export_dir="/data/export/doc-1",
+            markdown_path="/data/export/doc-1/doc.md",
+            image_count=0,
+        )
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(export_result)
+            result = cli_runner.invoke(main, ["export", "doc-1"])
+
+        assert result.exit_code == 0
+        wf_input = mock_start.call_args[0][1]
+        assert wf_input.output_dir == ""
+        assert wf_input.output_dir != str(tmp_path.resolve())
 
 
 # ---------------------------------------------------------------------------
