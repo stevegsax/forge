@@ -107,13 +107,14 @@ The dev ocr worker installs its own `ocr-batch-tracker` Schedule inside `forge-d
 
 Commands that never connect to Temporal — `ocr tracker-status`, the `migrate` commands, `make db-change` — are unaffected by any of this.
 
-## Deployed state (verified 2026-08-03)
+## Deployed state (verified 2026-09-13)
 
 Re-derive rather than trusting this section; the commands are in the next one.
 
-- **Production is up and runs `104c14b`.** Three pollers — `prod-forge-worker-1@104c14b` and `prod-forge-worker-2@104c14b` on `forge-task-queue`, `prod-ocr-worker@104c14b` on `ocr-task-queue` — all on `:7243` in `forge-prod`. `~/repos-sax/forge-prod` is clean at `104c14b`, matching the stamps. The `ocr-batch-tracker` Schedule fires every 120s and its runs complete.
+- **Production is up and runs `12c0efd`.** Three pollers — `prod-forge-worker-1@12c0efd` and `prod-forge-worker-2@12c0efd` on `forge-task-queue`, `prod-ocr-worker@12c0efd` on `ocr-task-queue` — all on `:7243` in `forge-prod`. `~/repos-sax/forge-prod` is clean at `12c0efd`, matching the stamps. The `ocr-batch-tracker` Schedule fires every 300s (it adopted the 2026-08-04 re-tune at the deploy restart, which is when `_ensure_schedule` reconciles it) and its runs complete.
 - **There is no pbook poller on either lane.** The `com.saxcapital.pbook-worker` label is installed but `disabled` (`launchctl print-disabled gui/$UID`), pending the operator's password rotation for the pbook credential. `pbook-task-queue` exists on both servers with an empty poller list.
-- **The dev lane is down.** No poller on any dev queue. Its `ocr-batch-tracker` Schedule keeps firing anyway — schedules live on the server, not in the worker — so its runs time out and `ocr-task-queue` carries a growing workflow backlog (~700 as of this writing). Restarting the pair drains it: `make dev-worker WORKER=forge` and `make dev-worker WORKER=ocr`.
+- **The dev lane is up** at `dev-forge-worker@839b52d-dirty` and `dev-ocr-worker@839b52d-dirty`, with no backlog on either dev queue. The stamp is taken at launch and the lane execs the live tree, so it lags any commit made after the workers started, and `-dirty` is expected.
+- **Both shared stacks had to be restarted by hand on 2026-09-13.** They had been down since host restarts in the preceding weeks — podman's `unless-stopped` policy does not restart a container that had already exited — during which the three launchd prod workers crash-looped every 10s (`ThrottleInterval`) and wrote ~1.5 GB each into their unrotated launchd logs under `~/.local/state/forge/logs/`. **Check `podman ps` before diagnosing a dead worker**, and truncate those logs in place (`: > <file>`) rather than removing them, since the workers hold open descriptors on them.
 
 ## Checking whether workers are running
 
