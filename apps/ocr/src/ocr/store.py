@@ -30,8 +30,11 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 # store.py re-exposes it via this import so ``from ocr.store import
 # OcrProcessingStatus`` keeps working.
 from ocr.models import OcrProcessingStatus as OcrProcessingStatus
+from ocr.models import SourceBlobRef
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from sax_platform.contracts.s3_blobs import S3Blobs
     from sqlalchemy import Engine
     from sqlalchemy.dialects.postgresql import Insert as PostgresInsert
@@ -80,6 +83,11 @@ class FileContentBlob(Base):
     __tablename__ = "ocr_file_content_blobs"
 
     id: Mapped[str] = mapped_column(sa.String, primary_key=True)
+    #: The document this blob belongs to, for the *retained original upload* only
+    #: (owner directive 2026-09-13). NULL on a chunk blob — chunk blobs are still
+    #: deleted as soon as their batch is submitted, so a link on one would be
+    #: dangling by design — and NULL on every row written before revision 003.
+    document_id: Mapped[str | None] = mapped_column(sa.String, nullable=True, index=True)
     s3_key: Mapped[str] = mapped_column(sa.String, nullable=False)
     mime_type: Mapped[str] = mapped_column(sa.String, nullable=False)
     file_size_bytes: Mapped[int] = mapped_column(sa.Integer, nullable=False)
@@ -344,9 +352,16 @@ def save_file_content(
     data: bytes,
     mime_type: str,
     file_size_bytes: int,
+    document_id: str | None = None,
     blobs: S3Blobs,
 ) -> None:
-    """Upload file bytes to S3 and record the reference in file_content_blobs."""
+    """Upload file bytes to S3 and record the reference in file_content_blobs.
+
+    *document_id* links the blob to the document it is the original upload for.
+    It stays ``None`` for a chunk blob (deleted right after its batch is
+    submitted, so a link would dangle) — see :func:`get_source_blob_for_document`
+    for the read side.
+    """
     s3_key = blobs.build_key(content_id)
     blobs.put(s3_key, data, mime_type)
     insert_or_ignore(
@@ -354,6 +369,7 @@ def save_file_content(
         _FILE_CONTENT_BLOBS_TABLE,
         {
             "id": content_id,
+            "document_id": document_id,
             "s3_key": s3_key,
             "mime_type": mime_type,
             "file_size_bytes": file_size_bytes,
@@ -377,6 +393,67 @@ def get_file_content(
         result = dict(row)
     result["data"] = blobs.get(result["s3_key"])
     return result
+
+
+def get_source_blobs_for_documents(
+    engine: Engine, document_ids: Sequence[str]
+) -> dict[str, SourceBlobRef]:
+    """Map each of *document_ids* that has a retained original upload to its blob.
+
+    One query for the whole set, so a caller listing N rows pays one round trip
+    rather than N (``execute_list_ocr_jobs``). Ids with no blob row are simply
+    absent from the mapping.
+
+    A document has at most one source blob in practice (one upload, one row), but
+    re-submitting the same file under an explicit ``--document-id`` writes a
+    second row; the newest wins, ties broken on ``id`` so the answer is
+    deterministic. That rule lives here only — :func:`get_source_blob_for_document`
+    is this function at one id.
+
+    Bound: every id becomes one bind parameter, and a driver caps those per
+    statement (Postgres at 65535; SQLite's build-time
+    ``SQLITE_MAX_VARIABLE_NUMBER`` can be as low as 999). The listing caller
+    passes at most two ids per returned row, so a page of ~500 or fewer is safe
+    anywhere and the default page of 50 is never close. A caller that asks for a
+    page of tens of thousands would hit the driver's cap as a loud error, not a
+    wrong answer; bounding ``ocr list --limit`` (today unbounded) is the fix if
+    that ever becomes reachable.
+    """
+    unique_ids = tuple(dict.fromkeys(document_ids))
+    if not unique_ids:
+        return {}
+    t = _FILE_CONTENT_BLOBS_TABLE
+    stmt = (
+        sa.select(t.c.id, t.c.document_id, t.c.s3_key, t.c.mime_type, t.c.file_size_bytes)
+        .where(t.c.document_id.in_(unique_ids))
+        .order_by(t.c.created_at.desc(), t.c.id)
+    )
+    with engine.connect() as conn:
+        rows = conn.execute(stmt).mappings().all()
+    found: dict[str, SourceBlobRef] = {}
+    for row in rows:
+        # Rows arrive newest-first, so the first row seen for a document is the
+        # one that wins; later (older) rows for the same document are skipped.
+        found.setdefault(
+            row["document_id"],
+            SourceBlobRef(
+                content_id=row["id"],
+                s3_key=row["s3_key"],
+                mime_type=row["mime_type"],
+                file_size_bytes=row["file_size_bytes"],
+            ),
+        )
+    return found
+
+
+def get_source_blob_for_document(engine: Engine, document_id: str) -> SourceBlobRef | None:
+    """Return the retained original upload recorded for *document_id*, or None.
+
+    Returns ``None`` for a document OCR'd before the retention change — its blob
+    was deleted at submit and no row survives to find. Selection among several
+    rows for one document is :func:`get_source_blobs_for_documents`' rule.
+    """
+    return get_source_blobs_for_documents(engine, (document_id,)).get(document_id)
 
 
 def delete_file_content(engine: Engine, content_id: str, blobs: S3Blobs) -> None:

@@ -201,6 +201,21 @@ class OcrFetchStoreInput(BaseModel):
     workflow_id: str
 
 
+class OcrReadStoreInput(BaseModel):
+    """Input to the ``read_and_store_file_content`` activity.
+
+    ``document_id`` is the document the uploaded bytes belong to — minted by the
+    submit workflow before this activity runs — and is recorded on the blob row so
+    the original upload stays retrievable after OCR (owner directive 2026-09-13).
+    It is the *parent* document id: for a split document the per-chunk ids
+    (``<doc>__chunk_N``) never reach this activity, which sees only the whole
+    uploaded file.
+    """
+
+    file_path: str
+    document_id: str
+
+
 class OcrSplitInput(BaseModel):
     """Input to the ``split_file_into_chunks`` activity."""
 
@@ -262,6 +277,23 @@ class FileContentRef(BaseModel):
     file_size_bytes: int
 
 
+class SourceBlobRef(BaseModel):
+    """The retained original upload for a document: its blob row, without the bytes.
+
+    Returned by ``ocr.store.get_source_blob_for_document`` — the read side of the
+    document → source-blob link written at upload. Carries ``s3_key`` (which
+    ``FileContentRef`` does not) because the retrieval path needs to fetch the
+    object and the export result reports where it lives.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    content_id: str
+    s3_key: str
+    mime_type: str
+    file_size_bytes: int
+
+
 class OcrParseResult(BaseModel):
     """Result from parse_ocr_result activity."""
 
@@ -315,13 +347,22 @@ class OcrExportInput(BaseModel):
 
 
 class OcrExportResult(BaseModel):
-    """Result from the OcrExportWorkflow."""
+    """Result from the OcrExportWorkflow.
+
+    The three ``source_*`` fields describe the retained original upload: they are
+    all set when a source blob row exists for the document, and all ``None`` when
+    none does (a document OCR'd before the retention change, whose blob was
+    deleted at submit, has no row to find).
+    """
 
     document_id: str
     export_dir: str
     markdown_path: str
     image_count: int
     status: str = "exported"
+    source_content_id: str | None = None
+    source_s3_key: str | None = None
+    source_path: str | None = None
 
 
 class OcrMarkInput(BaseModel):
@@ -338,10 +379,27 @@ class OcrDuplicateCheckResult(BaseModel):
 
 
 class OcrMarkResult(BaseModel):
-    """Result from mark/clear removal workflows."""
+    """Result from mark/clear removal workflows.
+
+    The two ``source_*`` fields name the retained original upload for the
+    document (owner directive 2026-09-13: every per-document status message says
+    which blob the PDF is). They are both set when a source blob row exists and
+    both ``None`` when none does — a document OCR'd before the retention change
+    has no row to find. For a chunk id (``<doc>__chunk_N``) they describe the
+    *parent* document's upload, which is the only source that still exists.
+
+    They describe the blob, not the mark: ``found`` reports whether an
+    ``ocr_results`` row was updated, while the blob lives in
+    ``ocr_file_content_blobs``. A document whose OCR result row is absent — a
+    submission still in flight, or a typo'd id that happens to match an upload —
+    is reported with ``found`` false and its source fields set, and that
+    combination is deliberate rather than an inconsistency to normalize away.
+    """
 
     document_id: str
     found: bool
+    source_content_id: str | None = None
+    source_s3_key: str | None = None
 
 
 class OcrJobEntry(BaseModel):
@@ -349,6 +407,13 @@ class OcrJobEntry(BaseModel):
 
     ``status`` is the derived display label (``OcrJobDerivedStatus``), serialized
     as its string value for JSON compatibility.
+
+    The two ``source_*`` fields name the retained original upload for the row's
+    document (owner directive 2026-09-13: a status line should say which blob the
+    PDF is). They are both set when a source blob row exists and both ``None``
+    when none does — a document OCR'd before the retention change has no row to
+    find. For a chunk row (``<doc>__chunk_N``) they describe the *parent*
+    document's upload, which is the only source that still exists.
     """
 
     file_path: str
@@ -356,6 +421,8 @@ class OcrJobEntry(BaseModel):
     status: OcrJobDerivedStatus = OcrJobDerivedStatus.UNKNOWN
     chunk_count: int = 1
     created_at: str = ""
+    source_content_id: str | None = None
+    source_s3_key: str | None = None
 
 
 class OcrListJobsInput(BaseModel):

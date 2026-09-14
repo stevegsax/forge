@@ -23,6 +23,7 @@ from ocr.activities import (
     _get_export_dir,
     _mime_to_extension,
     _strip_image_prefix,
+    build_mark_result,
     build_ocr_batch_body,
     compute_file_hash,
     detect_mime_type,
@@ -35,8 +36,11 @@ from ocr.activities import (
     execute_split_file_into_chunks,
     execute_store_ocr_result,
     parse_ocr_pages,
+    resolve_source_blob,
     rewrite_image_references,
     rewrite_ocr_uris_to_local,
+    source_candidate_ids,
+    source_lookup_ids,
     validate_file_size,
 )
 from ocr.models import (
@@ -45,11 +49,14 @@ from ocr.models import (
     OcrFetchStoreInput,
     OcrJobDerivedStatus,
     OcrListJobsInput,
+    OcrMarkResult,
     OcrProcessingStatus,
+    OcrReadStoreInput,
     OcrReassembleInput,
     OcrSplitInput,
     OcrStatusUpsertInput,
     OcrSubmitBatchInput,
+    SourceBlobRef,
     TrackerHeartbeatInput,
     TrackerLiveJob,
 )
@@ -58,6 +65,7 @@ from ocr.store import (
     get_ocr_images,
     get_ocr_job_status,
     get_ocr_result,
+    get_source_blob_for_document,
     save_file_content,
     save_ocr_result,
     upsert_ocr_job_status,
@@ -244,13 +252,27 @@ class TestExecuteReadAndStoreFile:
         data = b"%PDF-1.4 fake pdf bytes"
         path.write_bytes(data)
 
-        ref = execute_read_and_store_file(str(path), engine, blobs)
+        ref = execute_read_and_store_file(str(path), engine, blobs, document_id="doc-read")
 
         assert ref.mime_type == "application/pdf"
         assert ref.file_size_bytes == len(data)
         stored = get_file_content(engine, ref.content_id, blobs)
         assert stored is not None
         assert stored["data"] == data
+
+    def test_links_document_id_to_source_blob(self, store_engine, blobs, tmp_path) -> None:
+        """The uploaded file's blob is recorded against its document id so the
+        original upload stays retrievable after OCR (owner directive 2026-09-13)."""
+        engine = store_engine
+        path = tmp_path / "linked.pdf"
+        data = b"%PDF-1.4 linked bytes"
+        path.write_bytes(data)
+
+        ref = execute_read_and_store_file(str(path), engine, blobs, document_id="doc-linked")
+
+        source = get_source_blob_for_document(engine, "doc-linked")
+        assert source is not None
+        assert source.content_id == ref.content_id
 
 
 # ---------------------------------------------------------------------------
@@ -412,11 +434,13 @@ class TestExecuteSplitFileIntoChunks:
         assert (result.chunks[1].page_start, result.chunks[1].page_end) == (26, 50)
         assert (result.chunks[2].page_start, result.chunks[2].page_end) == (51, 60)
 
-    def test_original_blob_deleted_after_split(self, store_engine, blobs) -> None:
-        """After a multi-chunk split, the original blob is deleted; chunk blobs exist."""
+    def test_original_blob_kept_after_split(self, store_engine, blobs) -> None:
+        """After a multi-chunk split, the ORIGINAL blob is retained (owner
+        directive 2026-09-13 — the PDF copy is kept after OCR); chunk blobs also
+        exist."""
         engine = store_engine
         pdf_data = _create_test_pdf(MAX_PAGES + 1)
-        content_id = "delete-test"
+        content_id = "keep-after-split-test"
         save_file_content(
             engine,
             content_id=content_id,
@@ -430,9 +454,39 @@ class TestExecuteSplitFileIntoChunks:
             content_id, "application/pdf", len(pdf_data), engine, blobs
         )
 
-        assert get_file_content(engine, content_id, blobs) is None
+        assert get_file_content(engine, content_id, blobs) is not None
         for chunk in result.chunks:
             assert get_file_content(engine, chunk.content_id, blobs) is not None
+
+    def test_chunk_blobs_are_not_linked_to_any_document(self, store_engine, blobs) -> None:
+        """Chunk blobs stay unlinked (document_id NULL): each chunk is deleted
+        as soon as its batch is submitted, so a link on one would dangle. Only
+        the original uploaded blob is the document's retained source of record."""
+        engine = store_engine
+        pdf_data = _create_test_pdf(MAX_PAGES + 1)
+        content_id = "split-link-test"
+        save_file_content(
+            engine,
+            content_id=content_id,
+            data=pdf_data,
+            mime_type="application/pdf",
+            file_size_bytes=len(pdf_data),
+            document_id="doc-split",
+            blobs=blobs,
+        )
+
+        result = execute_split_file_into_chunks(
+            content_id, "application/pdf", len(pdf_data), engine, blobs
+        )
+
+        assert len(result.chunks) > 1
+
+        source = get_source_blob_for_document(engine, "doc-split")
+        assert source is not None
+        assert source.content_id == content_id
+
+        for chunk in result.chunks:
+            assert get_source_blob_for_document(engine, chunk.content_id) is None
 
     def test_original_blob_kept_for_single_chunk(self, store_engine, blobs) -> None:
         """The single-chunk case preserves the original blob."""
@@ -867,6 +921,280 @@ class TestExecuteExportOcrDocument:
         assert f"]({image_id}.jpeg)" in content
         assert (tmp_path / f"{image_id}.jpeg").exists()
 
+    def test_exports_source_file_and_reports_it(self, store_engine, blobs, tmp_path) -> None:
+        """A retained source blob is written back out as ``source<ext>`` and the
+        result reports its content id, S3 key, and the file it was written to
+        (owner directive 2026-09-13)."""
+        engine = store_engine
+        pdf_bytes = b"%PDF-1.4 source bytes"
+        save_file_content(
+            engine,
+            content_id="src-export",
+            data=pdf_bytes,
+            mime_type="application/pdf",
+            file_size_bytes=len(pdf_bytes),
+            document_id="doc-with-source",
+            blobs=blobs,
+        )
+        save_ocr_result(
+            engine,
+            document_id="doc-with-source",
+            file_path="/orig/report.pdf",
+            text="hello",
+            model_name="m",
+            input_tokens=0,
+            output_tokens=0,
+            batch_id="b",
+            workflow_id="wf",
+        )
+
+        result = execute_export_ocr_document(
+            document_id="doc-with-source", output_dir=str(tmp_path), engine=engine, blobs=blobs
+        )
+
+        assert result.status == "exported"
+        assert result.source_content_id == "src-export"
+        assert result.source_s3_key
+        assert result.source_path is not None
+        source_path = Path(result.source_path)
+        assert source_path.name == "source.pdf"
+        assert source_path.exists()
+        assert source_path.read_bytes() == pdf_bytes
+
+    def test_export_source_fields_not_swapped_when_key_and_id_differ(
+        self, store_engine, ocr_s3, tmp_path
+    ) -> None:
+        """Pins ``source_content_id`` and ``source_s3_key`` to their correct
+        values when the two genuinely differ.
+
+        The (autouse) ``ocr_s3`` fixture points at the mocked bucket without a
+        key prefix; the (non-autouse) ``blobs`` fixture used elsewhere builds a
+        bare ``S3Blobs(bucket)`` (prefix defaults to ``""``), which makes every
+        blob's S3 key byte-identical to its content id — with id == key, no
+        assertion can tell a swapped implementation from a correct one.
+        Building an ``S3Blobs`` with an explicit non-empty prefix here makes
+        the two values genuinely differ, so a transposed implementation fails
+        this test (see
+        ``TestListOcrJobsSourceFields.test_source_fields_are_not_swapped_when_key_and_id_differ``).
+        """
+        from sax_platform.contracts.s3_blobs import S3Blobs
+
+        blobs = S3Blobs(ocr_s3, "srcpfx/")
+
+        engine = store_engine
+        pdf_bytes = b"%PDF-1.4 distinct export bytes"
+        save_file_content(
+            engine,
+            content_id="src-export-distinct",
+            data=pdf_bytes,
+            mime_type="application/pdf",
+            file_size_bytes=len(pdf_bytes),
+            document_id="doc-export-distinct",
+            blobs=blobs,
+        )
+        save_ocr_result(
+            engine,
+            document_id="doc-export-distinct",
+            file_path="/orig/report.pdf",
+            text="hello",
+            model_name="m",
+            input_tokens=0,
+            output_tokens=0,
+            batch_id="b",
+            workflow_id="wf",
+        )
+
+        expected = get_source_blob_for_document(engine, "doc-export-distinct")
+        assert expected is not None
+        # Guard: if this ever degrades to id == key, the test below would pass
+        # regardless of which field held which value — recreating the hole.
+        assert expected.s3_key != expected.content_id
+
+        result = execute_export_ocr_document(
+            document_id="doc-export-distinct",
+            output_dir=str(tmp_path),
+            engine=engine,
+            blobs=blobs,
+        )
+
+        assert result.status == "exported"
+        assert result.source_content_id == expected.content_id
+        assert result.source_s3_key == expected.s3_key
+
+    def test_export_without_source_blob_leaves_source_fields_none(
+        self, store_engine, blobs, tmp_path
+    ) -> None:
+        """A document with no retained source blob (never uploaded under the
+        retention change) exports its markdown but writes no ``source.*`` file."""
+        engine = store_engine
+        save_ocr_result(
+            engine,
+            document_id="doc-no-source",
+            file_path="/orig/report.pdf",
+            text="hello",
+            model_name="m",
+            input_tokens=0,
+            output_tokens=0,
+            batch_id="b",
+            workflow_id="wf",
+        )
+
+        result = execute_export_ocr_document(
+            document_id="doc-no-source", output_dir=str(tmp_path), engine=engine, blobs=blobs
+        )
+
+        assert result.status == "exported"
+        assert result.source_content_id is None
+        assert result.source_s3_key is None
+        assert result.source_path is None
+        assert not any(p.name.startswith("source.") for p in tmp_path.iterdir())
+
+    def test_export_of_chunk_finds_parent_document_source_blob(
+        self, store_engine, blobs, tmp_path
+    ) -> None:
+        """A chunk id (``<doc>__chunk_N``) has no source blob of its own — the
+        export falls back to the parent document's retained upload."""
+        engine = store_engine
+        pdf_bytes = b"%PDF-1.4 parent source bytes"
+        save_file_content(
+            engine,
+            content_id="src-parent",
+            data=pdf_bytes,
+            mime_type="application/pdf",
+            file_size_bytes=len(pdf_bytes),
+            document_id="doc-1",
+            blobs=blobs,
+        )
+        save_ocr_result(
+            engine,
+            document_id="doc-1__chunk_0",
+            file_path="/orig/report.pdf",
+            text="chunk text",
+            model_name="m",
+            input_tokens=0,
+            output_tokens=0,
+            batch_id="b",
+            workflow_id="wf",
+        )
+
+        result = execute_export_ocr_document(
+            document_id="doc-1__chunk_0", output_dir=str(tmp_path), engine=engine, blobs=blobs
+        )
+
+        assert result.status == "exported"
+        assert result.source_content_id == "src-parent"
+        assert result.source_path is not None
+        assert Path(result.source_path).exists()
+
+
+# ---------------------------------------------------------------------------
+# source_lookup_ids
+# ---------------------------------------------------------------------------
+
+
+class TestSourceLookupIds:
+    def test_parent_document_returns_itself_only(self) -> None:
+        assert source_lookup_ids("doc-1") == ("doc-1",)
+
+    def test_chunk_id_falls_back_to_parent(self) -> None:
+        assert source_lookup_ids("doc-1__chunk_3") == ("doc-1__chunk_3", "doc-1")
+
+
+# ---------------------------------------------------------------------------
+# source_candidate_ids
+# ---------------------------------------------------------------------------
+
+
+class TestSourceCandidateIds:
+    """The id-set builder for the listing's batched source-blob read (R9): every
+    requested id plus each chunk's parent, deduplicated, in first-seen order."""
+
+    def test_plain_id_yields_itself(self) -> None:
+        assert source_candidate_ids(["doc-1"]) == ("doc-1",)
+
+    def test_chunk_id_yields_chunk_then_parent(self) -> None:
+        assert source_candidate_ids(["doc-1__chunk_2"]) == ("doc-1__chunk_2", "doc-1")
+
+    def test_id_repeated_across_inputs_appears_once(self) -> None:
+        assert source_candidate_ids(["doc-1", "doc-1"]) == ("doc-1",)
+
+    def test_two_chunks_of_one_parent_yield_parent_once(self) -> None:
+        result = source_candidate_ids(["doc-1__chunk_0", "doc-1__chunk_1"])
+        assert result.count("doc-1") == 1
+        assert set(result) == {"doc-1__chunk_0", "doc-1__chunk_1", "doc-1"}
+
+    def test_empty_string_id_is_dropped(self) -> None:
+        assert source_candidate_ids(["", "doc-1"]) == ("doc-1",)
+
+    def test_empty_input_yields_empty_tuple(self) -> None:
+        assert source_candidate_ids([]) == ()
+
+
+# ---------------------------------------------------------------------------
+# resolve_source_blob
+# ---------------------------------------------------------------------------
+
+
+class TestResolveSourceBlob:
+    """The pure resolver behind each listed job's source fields (R8): looks up
+    the job's own id first, then falls back to a chunk id's parent."""
+
+    def test_own_id_present_returns_its_ref(self) -> None:
+        ref = SourceBlobRef(
+            content_id="c1", s3_key="k1", mime_type="application/pdf", file_size_bytes=10
+        )
+        assert resolve_source_blob("doc-1", {"doc-1": ref}) == ref
+
+    def test_chunk_id_falls_back_to_parent_ref(self) -> None:
+        parent_ref = SourceBlobRef(
+            content_id="cp", s3_key="kp", mime_type="application/pdf", file_size_bytes=20
+        )
+        assert resolve_source_blob("doc-1__chunk_2", {"doc-1": parent_ref}) == parent_ref
+
+    def test_chunk_own_id_present_wins_over_parent(self) -> None:
+        own_ref = SourceBlobRef(
+            content_id="c-own", s3_key="k-own", mime_type="image/png", file_size_bytes=5
+        )
+        parent_ref = SourceBlobRef(
+            content_id="cp", s3_key="kp", mime_type="application/pdf", file_size_bytes=20
+        )
+        mapping = {"doc-1__chunk_0": own_ref, "doc-1": parent_ref}
+        assert resolve_source_blob("doc-1__chunk_0", mapping) == own_ref
+
+    def test_no_match_returns_none(self) -> None:
+        other_ref = SourceBlobRef(
+            content_id="x", s3_key="y", mime_type="application/pdf", file_size_bytes=1
+        )
+        assert resolve_source_blob("doc-1__chunk_0", {"other": other_ref}) is None
+
+    def test_empty_mapping_returns_none(self) -> None:
+        assert resolve_source_blob("doc-1", {}) is None
+
+
+# ---------------------------------------------------------------------------
+# build_mark_result
+# ---------------------------------------------------------------------------
+
+
+class TestBuildMarkResult:
+    """The pure builder behind ``mark_ocr_for_removal``/``clear_ocr_removal_mark``:
+    ``found`` and the source-blob fields are independent axes (R6)."""
+
+    def test_no_source_blob_yields_none_fields(self) -> None:
+        result = build_mark_result("doc-1", found=True, source=None)
+        assert result == OcrMarkResult(
+            document_id="doc-1", found=True, source_content_id=None, source_s3_key=None
+        )
+
+    def test_source_blob_populates_fields_independent_of_found(self) -> None:
+        ref = SourceBlobRef(
+            content_id="c1", s3_key="k1", mime_type="application/pdf", file_size_bytes=10
+        )
+        result = build_mark_result("doc-1", found=False, source=ref)
+        assert result == OcrMarkResult(
+            document_id="doc-1", found=False, source_content_id="c1", source_s3_key="k1"
+        )
+
 
 # ---------------------------------------------------------------------------
 # execute_check_ocr_duplicate
@@ -1081,6 +1409,238 @@ class TestListOcrJobs:
 
 
 # ---------------------------------------------------------------------------
+# execute_list_ocr_jobs (source fields — owner directive 2026-09-13)
+# ---------------------------------------------------------------------------
+
+
+class TestListOcrJobsSourceFields:
+    """Each listed job carries its retained source blob's id and key, if any
+    (R1-R3, R5-R6)."""
+
+    def test_job_with_retained_blob_carries_its_id_and_key(self, store_engine, blobs) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        save_file_content(
+            engine,
+            content_id="src-a",
+            data=b"%PDF-1.4 original",
+            mime_type="application/pdf",
+            file_size_bytes=18,
+            document_id="d-with-source",
+            blobs=blobs,
+        )
+        upsert_ocr_job_status(
+            engine,
+            request_id="r-with-source",
+            document_id="d-with-source",
+            file_path="/a.pdf",
+            status="stored",
+        )
+
+        result = execute_list_ocr_jobs(engine)
+
+        entry = next(j for j in result.jobs if j.document_id == "d-with-source")
+        expected = get_source_blob_for_document(engine, "d-with-source")
+        assert expected is not None
+        assert entry.source_content_id == "src-a"
+        assert entry.source_s3_key == expected.s3_key
+
+    def test_job_without_retained_blob_carries_none_for_both(self, store_engine) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        upsert_ocr_job_status(
+            engine,
+            request_id="r-no-source",
+            document_id="d-no-source",
+            file_path="/b.pdf",
+            status="stored",
+        )
+
+        result = execute_list_ocr_jobs(engine)
+
+        entry = next(j for j in result.jobs if j.document_id == "d-no-source")
+        assert entry.source_content_id is None
+        assert entry.source_s3_key is None
+
+    def test_chunk_job_carries_parent_documents_blob(self, store_engine, blobs) -> None:
+        """A listed chunk job (``<doc>__chunk_N``) has no blob of its own — the
+        only retained source is the parent's whole uploaded file."""
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        save_file_content(
+            engine,
+            content_id="src-parent",
+            data=b"%PDF-1.4 parent",
+            mime_type="application/pdf",
+            file_size_bytes=15,
+            document_id="d-parent",
+            blobs=blobs,
+        )
+        upsert_ocr_job_status(
+            engine,
+            request_id="r-chunk",
+            document_id="d-parent__chunk_1",
+            file_path="/parent.pdf",
+            status="stored",
+        )
+
+        result = execute_list_ocr_jobs(engine)
+
+        entry = next(j for j in result.jobs if j.document_id == "d-parent__chunk_1")
+        expected = get_source_blob_for_document(engine, "d-parent")
+        assert expected is not None
+        assert entry.source_content_id == "src-parent"
+        assert entry.source_s3_key == expected.s3_key
+
+    def test_source_fields_survive_status_filter(self, store_engine, blobs) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        save_file_content(
+            engine,
+            content_id="src-filtered",
+            data=b"%PDF-1.4 f",
+            mime_type="application/pdf",
+            file_size_bytes=10,
+            document_id="d-filtered",
+            blobs=blobs,
+        )
+        upsert_ocr_job_status(
+            engine,
+            request_id="r-filtered",
+            document_id="d-filtered",
+            file_path="/f.pdf",
+            status="stored",
+        )
+        upsert_ocr_job_status(
+            engine,
+            request_id="r-other",
+            document_id="d-other",
+            file_path="/o.pdf",
+            status="submitted",
+        )
+
+        result = execute_list_ocr_jobs(engine, status_filter="succeeded")
+
+        assert result.total == 1
+        assert result.jobs[0].source_content_id == "src-filtered"
+
+    def test_source_fields_survive_limit(self, store_engine, blobs) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        for i, doc_id in enumerate(("d-limit-1", "d-limit-2")):
+            save_file_content(
+                engine,
+                content_id=f"src-limit-{i}",
+                data=b"%PDF-1.4",
+                mime_type="application/pdf",
+                file_size_bytes=8,
+                document_id=doc_id,
+                blobs=blobs,
+            )
+            upsert_ocr_job_status(
+                engine,
+                request_id=f"r-limit-{i}",
+                document_id=doc_id,
+                file_path=f"/{doc_id}.pdf",
+                status="stored",
+            )
+
+        result = execute_list_ocr_jobs(engine, limit=1)
+
+        assert len(result.jobs) == 1
+        assert result.jobs[0].source_content_id is not None
+
+    def test_empty_listing_returns_zero_jobs(self, store_engine) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+
+        result = execute_list_ocr_jobs(engine)
+
+        assert result.jobs == []
+        assert result.total == 0
+
+    def test_all_rows_filtered_away_returns_zero_jobs(self, store_engine) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        upsert_ocr_job_status(
+            engine,
+            request_id="r-solo",
+            document_id="d-solo",
+            file_path="/solo.pdf",
+            status="stored",
+        )
+
+        result = execute_list_ocr_jobs(engine, status_filter="errored")
+
+        assert result.jobs == []
+        assert result.total == 0
+
+    def test_source_fields_are_not_swapped_when_key_and_id_differ(
+        self, store_engine, ocr_s3
+    ) -> None:
+        """Pins ``source_content_id`` and ``source_s3_key`` to their correct
+        values when the two genuinely differ (R1-R3, R5-R6).
+
+        The autouse ``ocr_s3`` fixture deletes ``FORGE_OCR_S3_PREFIX``, and the
+        (non-autouse) ``blobs`` fixture builds a bare ``S3Blobs(bucket)``
+        (prefix defaults to ``""``), which makes every blob's S3 key
+        byte-identical to its content id — with id == key, no assertion can
+        tell a swapped implementation from a correct one. Building an
+        ``S3Blobs`` with an explicit non-empty ``prefix`` here makes the two
+        values genuinely differ, so a transposed implementation fails this test.
+        """
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+        from sax_platform.contracts.s3_blobs import S3Blobs
+
+        blobs = S3Blobs(ocr_s3, "srcpfx/")
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        save_file_content(
+            engine,
+            content_id="src-distinct",
+            data=b"%PDF-1.4 distinct",
+            mime_type="application/pdf",
+            file_size_bytes=18,
+            document_id="d-distinct",
+            blobs=blobs,
+        )
+        upsert_ocr_job_status(
+            engine,
+            request_id="r-distinct",
+            document_id="d-distinct",
+            file_path="/distinct.pdf",
+            status="stored",
+        )
+
+        expected = get_source_blob_for_document(engine, "d-distinct")
+        assert expected is not None
+        # Guard: if this ever degrades to id == key, the test below would pass
+        # regardless of which field held which value — recreating the hole.
+        assert expected.s3_key != expected.content_id
+
+        result = execute_list_ocr_jobs(engine)
+
+        entry = next(j for j in result.jobs if j.document_id == "d-distinct")
+        assert entry.source_content_id == "src-distinct"
+        assert entry.source_s3_key == expected.s3_key
+
+
+# ---------------------------------------------------------------------------
 # Tracker activities (T4.4 stateless status tracker)
 # ---------------------------------------------------------------------------
 
@@ -1274,7 +1834,9 @@ class TestActivityWrappers:
     ) -> None:
         path = tmp_path / "in.pdf"
         path.write_bytes(b"%PDF-1.4 bytes")
-        ref = await store_activities.read_and_store_file_content(str(path))
+        ref = await store_activities.read_and_store_file_content(
+            OcrReadStoreInput(file_path=str(path), document_id="wdoc-read")
+        )
         assert ref.mime_type == "application/pdf"
         assert get_file_content(store_engine, ref.content_id, blobs) is not None
 
@@ -1429,3 +1991,183 @@ class TestActivityWrappers:
         )
         result = await store_activities.list_ocr_jobs(OcrListJobsInput(limit=10, status_filter=""))
         assert result.total == 1
+
+
+# ---------------------------------------------------------------------------
+# mark_ocr_for_removal / clear_ocr_removal_mark: source-blob fields
+# ---------------------------------------------------------------------------
+
+
+class TestMarkUnmarkSourceFields:
+    """Both removal-mark activities report the retained source blob linked to
+    a document, alongside the ``found`` flag (R1-R6, owner directive
+    2026-09-13). Parametrized over the two activity names since the source-
+    field behavior is identical for mark and unmark."""
+
+    @pytest.mark.parametrize("method_name", ["mark_ocr_for_removal", "clear_ocr_removal_mark"])
+    async def test_reports_source_fields_when_blob_exists(
+        self, store_activities, store_engine, blobs, method_name
+    ) -> None:
+        save_file_content(
+            store_engine,
+            content_id="src-mark",
+            data=b"%PDF-1.4 mark bytes",
+            mime_type="application/pdf",
+            file_size_bytes=19,
+            document_id="d-mark",
+            blobs=blobs,
+        )
+        save_ocr_result(
+            store_engine,
+            document_id="d-mark",
+            file_path="",
+            text="t",
+            model_name="m",
+            input_tokens=0,
+            output_tokens=0,
+            batch_id="b",
+            workflow_id="wf",
+        )
+
+        expected = get_source_blob_for_document(store_engine, "d-mark")
+        assert expected is not None
+
+        method = getattr(store_activities, method_name)
+        result = await method("d-mark")
+
+        assert result.source_content_id == "src-mark"
+        assert result.source_s3_key == expected.s3_key
+
+    @pytest.mark.parametrize("method_name", ["mark_ocr_for_removal", "clear_ocr_removal_mark"])
+    async def test_source_fields_none_when_no_blob_linked(
+        self, store_activities, store_engine, method_name
+    ) -> None:
+        save_ocr_result(
+            store_engine,
+            document_id="d-no-blob",
+            file_path="",
+            text="t",
+            model_name="m",
+            input_tokens=0,
+            output_tokens=0,
+            batch_id="b",
+            workflow_id="wf",
+        )
+
+        method = getattr(store_activities, method_name)
+        result = await method("d-no-blob")
+
+        assert result.source_content_id is None
+        assert result.source_s3_key is None
+
+    @pytest.mark.parametrize("method_name", ["mark_ocr_for_removal", "clear_ocr_removal_mark"])
+    async def test_source_fields_not_swapped_when_key_and_id_differ(
+        self, store_activities, store_engine, ocr_s3, method_name
+    ) -> None:
+        """R4: pins the content id to ``source_content_id`` and the S3 key to
+        ``source_s3_key`` using a blob whose key genuinely differs from its
+        id.
+
+        The autouse ``ocr_s3`` fixture deletes ``FORGE_OCR_S3_PREFIX``, and
+        the ``store_activities`` fixture builds a bare ``S3Blobs(bucket)``
+        (prefix defaults to ``""``) — under that, every blob's S3 key is
+        byte-identical to its content id, so no assertion could tell a
+        transposed implementation from a correct one. The mark/unmark
+        activities read the key out of the database row rather than from
+        ``S3Blobs``, so building a *separate*, prefixed ``S3Blobs`` only for
+        ``save_file_content`` below is enough to make the two values genuinely
+        differ — ``store_activities`` itself does not need rebuilding.
+        """
+        from sax_platform.contracts.s3_blobs import S3Blobs
+
+        distinct_blobs = S3Blobs(ocr_s3, "srcpfx/")
+        save_file_content(
+            store_engine,
+            content_id="src-distinct",
+            data=b"%PDF-1.4 distinct",
+            mime_type="application/pdf",
+            file_size_bytes=18,
+            document_id="d-distinct",
+            blobs=distinct_blobs,
+        )
+        save_ocr_result(
+            store_engine,
+            document_id="d-distinct",
+            file_path="",
+            text="t",
+            model_name="m",
+            input_tokens=0,
+            output_tokens=0,
+            batch_id="b",
+            workflow_id="wf",
+        )
+
+        expected = get_source_blob_for_document(store_engine, "d-distinct")
+        assert expected is not None
+        # Guard: if this ever degrades to id == key, the assertion below would
+        # pass regardless of which field held which value — recreating the hole.
+        assert expected.s3_key != expected.content_id
+
+        method = getattr(store_activities, method_name)
+        result = await method("d-distinct")
+
+        assert result.source_content_id == "src-distinct"
+        assert result.source_s3_key == expected.s3_key
+
+    @pytest.mark.parametrize("method_name", ["mark_ocr_for_removal", "clear_ocr_removal_mark"])
+    async def test_chunk_resolves_to_parent_documents_blob(
+        self, store_activities, store_engine, blobs, method_name
+    ) -> None:
+        """R5: a chunk id (``<parent>__chunk_N``) has no blob of its own — its
+        own bytes no longer exist — so mark/unmark resolve the parent
+        document's retained upload instead."""
+        save_file_content(
+            store_engine,
+            content_id="src-parent-mark",
+            data=b"%PDF-1.4 parent",
+            mime_type="application/pdf",
+            file_size_bytes=15,
+            document_id="d-parent-mark",
+            blobs=blobs,
+        )
+        save_ocr_result(
+            store_engine,
+            document_id="d-parent-mark__chunk_0",
+            file_path="",
+            text="chunk text",
+            model_name="m",
+            input_tokens=0,
+            output_tokens=0,
+            batch_id="b",
+            workflow_id="wf",
+        )
+
+        method = getattr(store_activities, method_name)
+        result = await method("d-parent-mark__chunk_0")
+
+        assert result.source_content_id == "src-parent-mark"
+
+    @pytest.mark.parametrize("method_name", ["mark_ocr_for_removal", "clear_ocr_removal_mark"])
+    async def test_found_false_with_blob_but_no_ocr_result_row(
+        self, store_activities, store_engine, blobs, method_name
+    ) -> None:
+        """R6: ``found`` reports whether an ``ocr_results`` row was updated;
+        the source fields report the blob independently of it. A document
+        with a retained blob but no ``ocr_results`` row yields ``found is
+        False`` with both source fields populated."""
+        save_file_content(
+            store_engine,
+            content_id="src-orphan",
+            data=b"%PDF-1.4 orphan",
+            mime_type="application/pdf",
+            file_size_bytes=16,
+            document_id="d-orphan",
+            blobs=blobs,
+        )
+
+        method = getattr(store_activities, method_name)
+        result = await method("d-orphan")
+
+        assert result.found is False
+        assert result.source_content_id == "src-orphan"
+        assert result.source_s3_key is not None

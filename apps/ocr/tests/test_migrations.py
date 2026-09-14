@@ -49,6 +49,18 @@ def test_chain_creates_ocr_tables_with_own_version_table(forge_db_url: str) -> N
     assert "alembic_version" not in names  # not the default table name
 
 
+def test_chain_adds_document_id_column_to_file_content_blobs(forge_db_url: str) -> None:
+    """The retained-original-upload link (owner directive 2026-09-13): revision
+    003 adds a nullable ``document_id`` column to ``ocr_file_content_blobs``."""
+    run_migrations(forge_db_url)
+    engine = sa.create_engine(forge_db_url)
+    try:
+        columns = {col["name"] for col in sa.inspect(engine).get_columns("ocr_file_content_blobs")}
+    finally:
+        engine.dispose()
+    assert "document_id" in columns
+
+
 def test_verify_schema_passes_on_a_migrated_store(forge_db_url: str) -> None:
     """The startup check over OCR's real chain: apply, then verify.
 

@@ -18,6 +18,8 @@ from ocr.store import (
     get_ocr_job_status,
     get_ocr_result,
     get_ocr_results_missing_hash,
+    get_source_blob_for_document,
+    get_source_blobs_for_documents,
     mark_ocr_for_removal,
     ocr_image_id,
     reassign_ocr_images_document_id,
@@ -193,6 +195,166 @@ class TestFileContentBlob:
         result = get_file_content(engine, "c1", blobs)
         assert result["data"] == b"bytes"
         assert result["mime_type"] == "application/pdf"
+
+
+class TestSourceBlobForDocument:
+    """The retained-original link (owner directive 2026-09-13): a blob row can
+    record the document it belongs to, and that link is the read side used to
+    retrieve the original upload later."""
+
+    def test_round_trips_document_id(self, store_engine, blobs) -> None:
+        engine = store_engine
+        save_file_content(
+            engine,
+            content_id="src-1",
+            data=b"%PDF-1.4 original bytes",
+            mime_type="application/pdf",
+            file_size_bytes=24,
+            document_id="doc-1",
+            blobs=blobs,
+        )
+
+        ref = get_source_blob_for_document(engine, "doc-1")
+
+        assert ref is not None
+        assert ref.content_id == "src-1"
+        assert ref.mime_type == "application/pdf"
+        assert ref.file_size_bytes == 24
+        assert ref.s3_key != ""
+
+    def test_no_row_for_unknown_document_returns_none(self, store_engine) -> None:
+        assert get_source_blob_for_document(store_engine, "no-such-doc") is None
+
+    def test_blob_saved_without_document_id_stays_unlinked(self, store_engine, blobs) -> None:
+        """The default (no ``document_id``) leaves the blob unlinked — not even
+        findable by a lookup that happens to match its own content id."""
+        engine = store_engine
+        save_file_content(
+            engine,
+            content_id="src-orphan",
+            data=b"bytes",
+            mime_type="application/pdf",
+            file_size_bytes=5,
+            blobs=blobs,
+        )
+
+        assert get_source_blob_for_document(engine, "src-orphan") is None
+
+    def test_multiple_blobs_for_one_document_returns_newest(self, store_engine, blobs) -> None:
+        engine = store_engine
+        save_file_content(
+            engine,
+            content_id="src-old",
+            data=b"old bytes",
+            mime_type="application/pdf",
+            file_size_bytes=9,
+            document_id="doc-multi",
+            blobs=blobs,
+        )
+        save_file_content(
+            engine,
+            content_id="src-new",
+            data=b"new bytes",
+            mime_type="application/pdf",
+            file_size_bytes=9,
+            document_id="doc-multi",
+            blobs=blobs,
+        )
+
+        ref = get_source_blob_for_document(engine, "doc-multi")
+
+        assert ref is not None
+        assert ref.content_id == "src-new"
+
+
+class TestGetSourceBlobsForDocuments:
+    """The batched read side of the retained-original link (R7): each requested
+    document id that has a retained blob maps to its ``SourceBlobRef``; ids with
+    no blob row are absent (never present with ``None``), and no chunk-to-parent
+    fallback is applied here — that belongs to the caller (``resolve_source_blob``)."""
+
+    def test_several_ids_each_resolve_to_own_blob(self, store_engine, blobs) -> None:
+        engine = store_engine
+        for doc_id, content_id in (("doc-a", "src-a"), ("doc-b", "src-b")):
+            save_file_content(
+                engine,
+                content_id=content_id,
+                data=b"%PDF-1.4",
+                mime_type="application/pdf",
+                file_size_bytes=8,
+                document_id=doc_id,
+                blobs=blobs,
+            )
+
+        result = get_source_blobs_for_documents(engine, ["doc-a", "doc-b"])
+
+        assert result["doc-a"].content_id == "src-a"
+        assert result["doc-b"].content_id == "src-b"
+
+    def test_unknown_id_is_absent(self, store_engine, blobs) -> None:
+        engine = store_engine
+        save_file_content(
+            engine,
+            content_id="src-known",
+            data=b"%PDF-1.4",
+            mime_type="application/pdf",
+            file_size_bytes=8,
+            document_id="doc-known",
+            blobs=blobs,
+        )
+
+        result = get_source_blobs_for_documents(engine, ["doc-known", "doc-unknown"])
+
+        assert "doc-known" in result
+        assert "doc-unknown" not in result
+
+    def test_empty_document_ids_returns_empty_dict(self, store_engine) -> None:
+        assert get_source_blobs_for_documents(store_engine, []) == {}
+
+    def test_multiple_blobs_for_one_document_returns_newest(self, store_engine, blobs) -> None:
+        engine = store_engine
+        save_file_content(
+            engine,
+            content_id="src-old",
+            data=b"old bytes",
+            mime_type="application/pdf",
+            file_size_bytes=9,
+            document_id="doc-multi",
+            blobs=blobs,
+        )
+        save_file_content(
+            engine,
+            content_id="src-new",
+            data=b"new bytes",
+            mime_type="application/pdf",
+            file_size_bytes=9,
+            document_id="doc-multi",
+            blobs=blobs,
+        )
+
+        result = get_source_blobs_for_documents(engine, ["doc-multi"])
+        single = get_source_blob_for_document(engine, "doc-multi")
+
+        assert single is not None
+        assert result["doc-multi"] == single
+
+    def test_no_chunk_to_parent_fallback(self, store_engine, blobs) -> None:
+        """Asked for a chunk id whose parent has a retained blob, the chunk id is
+        absent from the mapping — the fallback is the caller's responsibility."""
+        engine = store_engine
+        save_file_content(
+            engine,
+            content_id="src-parent",
+            data=b"%PDF-1.4",
+            mime_type="application/pdf",
+            file_size_bytes=8,
+            document_id="doc-parent",
+            blobs=blobs,
+        )
+
+        result = get_source_blobs_for_documents(engine, ["doc-parent__chunk_0"])
+
+        assert "doc-parent__chunk_0" not in result
 
 
 class TestOcrImage:

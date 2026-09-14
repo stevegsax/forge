@@ -38,6 +38,8 @@ from ocr.cli import (
 )
 from ocr.models import (
     OcrExportResult,
+    OcrJobDerivedStatus,
+    OcrJobEntry,
     OcrListJobsResult,
     OcrMarkResult,
 )
@@ -99,7 +101,12 @@ class TestEcho:
         _echo(result)
         printed = capsys.readouterr().out
         parsed = json.loads(printed)
-        assert parsed == {"document_id": "doc-1", "found": True}
+        assert parsed == {
+            "document_id": "doc-1",
+            "found": True,
+            "source_content_id": None,
+            "source_s3_key": None,
+        }
 
     def test_non_pydantic_result_falls_back_to_json_dumps(
         self, capsys: pytest.CaptureFixture
@@ -373,6 +380,57 @@ class TestListCommand:
         assert "Error: boom" in result.output
 
 
+class TestListCommandSourceFields:
+    """The printed JSON carries each job's source fields (R4; owner directive
+    2026-09-13) — present with their values, or explicit JSON ``null`` when the
+    document has no retained source blob."""
+
+    def test_entry_with_source_fields_prints_their_values(self, cli_runner: CliRunner) -> None:
+        list_result = OcrListJobsResult(
+            jobs=[
+                OcrJobEntry(
+                    file_path="/a.pdf",
+                    document_id="doc-1",
+                    status=OcrJobDerivedStatus.SUCCEEDED,
+                    source_content_id="src-1",
+                    source_s3_key="ocr/src-1",
+                )
+            ],
+            total=1,
+        )
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(list_result)
+            result = cli_runner.invoke(main, ["list"])
+
+        assert result.exit_code == 0
+        parsed = json.loads(result.output)
+        assert parsed["jobs"][0]["source_content_id"] == "src-1"
+        assert parsed["jobs"][0]["source_s3_key"] == "ocr/src-1"
+
+    def test_entry_without_source_blob_prints_null_not_omitted(self, cli_runner: CliRunner) -> None:
+        list_result = OcrListJobsResult(
+            jobs=[
+                OcrJobEntry(
+                    file_path="/b.pdf",
+                    document_id="doc-2",
+                    status=OcrJobDerivedStatus.PROCESSING,
+                )
+            ],
+            total=1,
+        )
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(list_result)
+            result = cli_runner.invoke(main, ["list"])
+
+        assert result.exit_code == 0
+        parsed = json.loads(result.output)
+        entry = parsed["jobs"][0]
+        assert "source_content_id" in entry
+        assert entry["source_content_id"] is None
+        assert "source_s3_key" in entry
+        assert entry["source_s3_key"] is None
+
+
 # ---------------------------------------------------------------------------
 # export
 # ---------------------------------------------------------------------------
@@ -452,6 +510,47 @@ class TestExportCommand:
         # so resolve the expectation the same way rather than string-concatenating.
         assert wf_input.output_dir == str((tmp_path / relative_arg).resolve())
 
+    def test_source_fields_included_when_present(self, cli_runner: CliRunner) -> None:
+        """The retained original upload's fields (owner directive 2026-09-13)
+        appear in the printed JSON when the workflow result carries them."""
+        export_result = OcrExportResult(
+            document_id="doc-1",
+            export_dir="/data/export/doc-1",
+            markdown_path="/data/export/doc-1/doc.md",
+            image_count=0,
+            source_content_id="src-1",
+            source_s3_key="ocr/src-1",
+            source_path="/data/export/doc-1/source.pdf",
+        )
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(export_result)
+            result = cli_runner.invoke(main, ["export", "doc-1"])
+
+        assert result.exit_code == 0
+        parsed = json.loads(result.output)
+        assert parsed["source_content_id"] == "src-1"
+        assert parsed["source_s3_key"] == "ocr/src-1"
+        assert parsed["source_path"] == "/data/export/doc-1/source.pdf"
+
+    def test_source_fields_print_as_null_when_absent(self, cli_runner: CliRunner) -> None:
+        """A document with no retained source blob prints the three fields as
+        JSON ``null``, not omitted."""
+        export_result = OcrExportResult(
+            document_id="doc-1",
+            export_dir="/data/export/doc-1",
+            markdown_path="/data/export/doc-1/doc.md",
+            image_count=0,
+        )
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(export_result)
+            result = cli_runner.invoke(main, ["export", "doc-1"])
+
+        assert result.exit_code == 0
+        parsed = json.loads(result.output)
+        assert parsed["source_content_id"] is None
+        assert parsed["source_s3_key"] is None
+        assert parsed["source_path"] is None
+
     def test_omitted_output_dir_stays_empty_not_cwd(
         self,
         cli_runner: CliRunner,
@@ -491,12 +590,39 @@ class TestMarkCommand:
 
         assert result.exit_code == 0
         parsed = json.loads(result.output)
-        assert parsed == {"document_id": "doc-1", "found": True}
+        assert parsed == {
+            "document_id": "doc-1",
+            "found": True,
+            "source_content_id": None,
+            "source_s3_key": None,
+        }
 
         call_args, call_kwargs = mock_start.call_args
         assert call_args[0] == "OcrMarkForRemovalWorkflow"
         assert call_args[1].document_id == "doc-1"
         assert call_kwargs["workflow_id"].startswith("ocr-mark-")
+
+    def test_source_fields_included_when_present(self, cli_runner: CliRunner) -> None:
+        """The retained original upload's fields (owner directive 2026-09-13)
+        appear in the printed JSON when the workflow result carries them."""
+        mark_result = OcrMarkResult(
+            document_id="doc-1",
+            found=True,
+            source_content_id="src-1",
+            source_s3_key="ocr/src-1",
+        )
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(mark_result)
+            result = cli_runner.invoke(main, ["mark", "doc-1"])
+
+        assert result.exit_code == 0
+        parsed = json.loads(result.output)
+        assert parsed == {
+            "document_id": "doc-1",
+            "found": True,
+            "source_content_id": "src-1",
+            "source_s3_key": "ocr/src-1",
+        }
 
     def test_error_exits_with_infrastructure_code(self, cli_runner: CliRunner) -> None:
         with patch("ocr.cli._start_and_wait") as mock_start:
@@ -516,12 +642,39 @@ class TestUnmarkCommand:
 
         assert result.exit_code == 0
         parsed = json.loads(result.output)
-        assert parsed == {"document_id": "doc-1", "found": False}
+        assert parsed == {
+            "document_id": "doc-1",
+            "found": False,
+            "source_content_id": None,
+            "source_s3_key": None,
+        }
 
         call_args, call_kwargs = mock_start.call_args
         assert call_args[0] == "OcrClearRemovalMarkWorkflow"
         assert call_args[1].document_id == "doc-1"
         assert call_kwargs["workflow_id"].startswith("ocr-unmark-")
+
+    def test_source_fields_included_when_present(self, cli_runner: CliRunner) -> None:
+        """The retained original upload's fields (owner directive 2026-09-13)
+        appear in the printed JSON when the workflow result carries them."""
+        mark_result = OcrMarkResult(
+            document_id="doc-1",
+            found=False,
+            source_content_id="src-1",
+            source_s3_key="ocr/src-1",
+        )
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(mark_result)
+            result = cli_runner.invoke(main, ["unmark", "doc-1"])
+
+        assert result.exit_code == 0
+        parsed = json.loads(result.output)
+        assert parsed == {
+            "document_id": "doc-1",
+            "found": False,
+            "source_content_id": "src-1",
+            "source_s3_key": "ocr/src-1",
+        }
 
     def test_error_exits_with_infrastructure_code(self, cli_runner: CliRunner) -> None:
         with patch("ocr.cli._start_and_wait") as mock_start:

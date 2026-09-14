@@ -39,6 +39,7 @@ from ocr.models import (
     OcrDuplicateCheckResult,
     OcrFetchStoreInput,
     OcrProcessingStatus,
+    OcrReadStoreInput,
     OcrReassembleInput,
     OcrSplitInput,
     OcrStatusHint,
@@ -79,7 +80,7 @@ def _ocr_activities_single(calls: dict[str, list]) -> list:
         return OcrDuplicateCheckResult(is_duplicate=False)
 
     @activity.defn(name="read_and_store_file_content")
-    async def read_and_store_file_content(file_path: str) -> FileContentRef:
+    async def read_and_store_file_content(input: OcrReadStoreInput) -> FileContentRef:
         return FileContentRef(content_id="c1", mime_type="application/pdf", file_size_bytes=10)
 
     @activity.defn(name="split_file_into_chunks")
@@ -186,6 +187,10 @@ class TestOcrSubmitOrdering:
         assert submissions[0].workflow_id == "ocr-store-doc-fixed"
         assert OcrProcessingStatus.SUBMITTED in calls["status"]
 
+        # The original upload's blob is retained — a single-chunk document never
+        # deletes it (owner directive 2026-09-13).
+        assert calls["deleted"] == []
+
 
 # ---------------------------------------------------------------------------
 # Test 2 — failed-chunk AC: fails promptly, sibling completes, no 26h wait
@@ -204,7 +209,7 @@ def _ocr_activities_multi(calls: dict[str, list]) -> list:
         return OcrDuplicateCheckResult(is_duplicate=False)
 
     @activity.defn(name="read_and_store_file_content")
-    async def read_and_store_file_content(file_path: str) -> FileContentRef:
+    async def read_and_store_file_content(input: OcrReadStoreInput) -> FileContentRef:
         return FileContentRef(content_id="orig", mime_type="application/pdf", file_size_bytes=10)
 
     @activity.defn(name="split_file_into_chunks")
@@ -394,3 +399,7 @@ class TestFailedChunkPropagatesPromptly:
         assert len(calls["reassembled"]) == 1
         outcomes = [p for p in calls["persist"] if isinstance(p, PersistBatchOutcome)]
         assert sorted(p.status for p in outcomes) == ["ended", "ended"]
+        # Each chunk's blob is deleted once fetched, but the original upload
+        # ("orig") is retained (owner directive 2026-09-13).
+        assert sorted(calls["deleted"]) == ["c0", "c1"]
+        assert "orig" not in calls["deleted"]

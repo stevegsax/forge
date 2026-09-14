@@ -35,6 +35,7 @@ with workflow.unsafe.imports_passed_through():
         OcrBuildRequestInput,
         OcrDuplicateCheckResult,
         OcrProcessingStatus,
+        OcrReadStoreInput,
         OcrReassembleInput,
         OcrSplitInput,
         OcrStatusUpsertInput,
@@ -92,7 +93,7 @@ class OcrSubmitWorkflow:
 
         file_content_ref = await workflow.execute_activity(
             "read_and_store_file_content",
-            input.file_path,
+            OcrReadStoreInput(file_path=input.file_path, document_id=document_id),
             start_to_close_timeout=_IO_TIMEOUT,
             retry_policy=_IO_RETRY,
             result_type=FileContentRef,
@@ -194,17 +195,26 @@ class OcrSubmitWorkflow:
             submitted.append((request_ref.request_id, chunk_doc_id))
             batch_refs.append(OcrBatchRef(batch_id=batch_id, request_id=request_ref.request_id))
 
-            # The input blob is now redundant (the request blob is in S3); reaped by
-            # bucket TTL, but delete eagerly to keep the store tidy.
-            try:
-                await workflow.execute_activity(
-                    "delete_file_content_blob",
-                    chunk.content_id,
-                    start_to_close_timeout=_IO_TIMEOUT,
-                    retry_policy=_IO_RETRY,
-                )
-            except Exception:
-                workflow.logger.warning("Failed to delete blob %s after submit", chunk.content_id)
+            # A *chunk* blob is redundant once its request blob is in S3, so delete
+            # it eagerly: nothing else reaps it (the bucket has no expiration
+            # lifecycle rule — deploy/s3/lifecycle.json expires only old versions
+            # and incomplete uploads). The ORIGINAL upload is never deleted here:
+            # it is the document's retained source of record, linked to the
+            # document by ``document_id`` and served by ``ocr export`` (owner
+            # directive 2026-09-13). For a single-chunk document the chunk IS the
+            # original, so nothing is deleted at all.
+            if chunk.content_id != split_result.original_content_id:
+                try:
+                    await workflow.execute_activity(
+                        "delete_file_content_blob",
+                        chunk.content_id,
+                        start_to_close_timeout=_IO_TIMEOUT,
+                        retry_policy=_IO_RETRY,
+                    )
+                except Exception:
+                    workflow.logger.warning(
+                        "Failed to delete chunk blob %s after submit", chunk.content_id
+                    )
 
         # Await every child concurrently. return_exceptions=True lets one child's
         # failure surface without abandoning siblings mid-flight — each settles on

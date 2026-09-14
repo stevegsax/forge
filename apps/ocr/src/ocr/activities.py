@@ -44,20 +44,24 @@ from ocr.models import (
     OcrMarkResult,
     OcrParseResult,
     OcrProcessingStatus,
+    OcrReadStoreInput,
     OcrReassembleInput,
     OcrSplitInput,
     OcrStatusUpsertInput,
     OcrStoreResult,
     OcrSubmitBatchInput,
+    SourceBlobRef,
     SplitResult,
     TrackerHeartbeatInput,
     TrackerLiveJob,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable, Mapping
+
     from sax_platform.contracts.s3_blobs import S3Blobs
     from sax_platform.ocr import ExtractedImage, MistralOcr
-    from sqlalchemy import Engine
+    from sqlalchemy import Engine, RowMapping
 
 logger = logging.getLogger(__name__)
 
@@ -248,8 +252,15 @@ def execute_read_and_store_file(
     file_path: str,
     engine: Engine,
     blobs: S3Blobs,
+    *,
+    document_id: str,
 ) -> FileContentRef:
-    """Read a file and store raw bytes (S3-backed) keyed by a new content id."""
+    """Read a file and store raw bytes (S3-backed) keyed by a new content id.
+
+    The blob row carries *document_id*, which is what makes the original upload
+    retrievable after OCR (owner directive 2026-09-13): this blob is the document's
+    source of record and is never deleted by the pipeline.
+    """
     from ocr.store import save_file_content
 
     path = Path(file_path)
@@ -262,6 +273,7 @@ def execute_read_and_store_file(
         data=raw,
         mime_type=mime_type,
         file_size_bytes=len(raw),
+        document_id=document_id,
         blobs=blobs,
     )
     return FileContentRef(content_id=content_id, mime_type=mime_type, file_size_bytes=len(raw))
@@ -274,10 +286,16 @@ def execute_split_file_into_chunks(
     engine: Engine,
     blobs: S3Blobs,
 ) -> SplitResult:
-    """Split a stored file into chunks for parallel OCR processing."""
+    """Split a stored file into chunks for parallel OCR processing.
+
+    The original blob is **kept** (owner directive 2026-09-13): it is the retained
+    source of record for the document, linked to it by ``document_id``. Only the
+    per-chunk blobs this writes are transient, and the submit workflow deletes each
+    of those once its batch is submitted.
+    """
     import fitz
 
-    from ocr.store import delete_file_content, get_file_content, save_file_content
+    from ocr.store import get_file_content, save_file_content
 
     if mime_type != "application/pdf":
         validate_file_size(file_size_bytes, mime_type)
@@ -350,7 +368,6 @@ def execute_split_file_into_chunks(
         )
 
     doc.close()
-    delete_file_content(engine, content_id, blobs)
     return SplitResult(chunks=chunks, total_pages=total_pages, original_content_id=content_id)
 
 
@@ -525,6 +542,87 @@ def execute_reassemble_ocr_chunks(
     )
 
 
+#: A chunk document id is the parent id plus this suffix (minted in
+#: ``OcrSubmitWorkflow`` as ``f"{document_id}__chunk_{index}"``).
+_CHUNK_DOCUMENT_ID_RE = re.compile(r"^(?P<parent>.+)__chunk_\d+$")
+
+
+def source_lookup_ids(document_id: str) -> tuple[str, ...]:
+    """The document ids to try, in order, when looking for a document's source blob.
+
+    A whole-document id is tried on its own. A chunk id (``<doc>__chunk_N``) falls
+    back to its parent, because the retained source is the *whole* uploaded file
+    the chunk was cut from — per-chunk blobs are deleted as soon as their batch is
+    submitted, so no chunk has a source blob of its own. Exporting a chunk
+    therefore writes the whole original file, which is deliberate: it is the only
+    source that still exists.
+    """
+    match = _CHUNK_DOCUMENT_ID_RE.match(document_id)
+    if match is None:
+        return (document_id,)
+    return (document_id, match.group("parent"))
+
+
+def source_candidate_ids(document_ids: Iterable[str]) -> tuple[str, ...]:
+    """Every id worth querying for the source blobs of *document_ids*, deduplicated.
+
+    The union of :func:`source_lookup_ids` over the inputs, in first-seen order, so
+    a listing resolves its whole page with one keyed query. Empty ids are dropped:
+    ``ocr_job_status.document_id`` defaults to ``""`` and no blob row is ever
+    written under that id.
+    """
+    candidates = (
+        candidate
+        for document_id in document_ids
+        if document_id
+        for candidate in source_lookup_ids(document_id)
+    )
+    return tuple(dict.fromkeys(candidates))
+
+
+def resolve_source_blob(
+    document_id: str, blobs_by_document: Mapping[str, SourceBlobRef]
+) -> SourceBlobRef | None:
+    """The source blob for *document_id* within an already-fetched mapping.
+
+    Pure: the parent-fallback rule is :func:`source_lookup_ids`' and is applied
+    here against whatever rows were fetched, so the single-document path
+    (:func:`find_source_blob`) and the batched listing path resolve identically.
+    """
+    for candidate in source_lookup_ids(document_id):
+        ref = blobs_by_document.get(candidate)
+        if ref is not None:
+            return ref
+    return None
+
+
+def find_source_blob(engine: Engine, document_id: str) -> SourceBlobRef | None:
+    """The source blob for one document, fetched and resolved."""
+    from ocr.store import get_source_blobs_for_documents
+
+    blobs_by_document = get_source_blobs_for_documents(engine, source_candidate_ids((document_id,)))
+    return resolve_source_blob(document_id, blobs_by_document)
+
+
+def build_mark_result(
+    document_id: str, *, found: bool, source: SourceBlobRef | None
+) -> OcrMarkResult:
+    """One mark/unmark result, with the document's retained source blob attached.
+
+    Pure, and shared by both mark activities so the two cannot report the blob
+    differently. *source* is independent of *found*: the mark is an
+    ``ocr_results`` update and the blob is an ``ocr_file_content_blobs`` row, so
+    a document with no OCR result row can still have a retained upload and is
+    reported with it.
+    """
+    return OcrMarkResult(
+        document_id=document_id,
+        found=found,
+        source_content_id=source.content_id if source is not None else None,
+        source_s3_key=source.s3_key if source is not None else None,
+    )
+
+
 def _get_export_dir(document_id: str, output_dir: str) -> Path:
     import os
 
@@ -542,7 +640,14 @@ def execute_export_ocr_document(
     engine: Engine,
     blobs: S3Blobs,
 ) -> OcrExportResult:
-    """Export OCR text + images to the filesystem."""
+    """Export OCR text + images to the filesystem.
+
+    When the document's original upload is still retained (every document OCR'd
+    since the 2026-09-13 retention change), its bytes are written alongside the
+    markdown as ``source<ext>`` and reported in the result. A document with no
+    retained blob exports exactly as before, with the three ``source_*`` fields
+    ``None``.
+    """
     from ocr.store import get_ocr_image, get_ocr_images, get_ocr_result
 
     ocr_row = get_ocr_result(engine, document_id)
@@ -573,11 +678,21 @@ def execute_export_ocr_document(
     original_stem = Path(ocr_row["file_path"]).stem if ocr_row.get("file_path") else document_id
     md_path = export_path / f"{original_stem}.md"
     md_path.write_text(exported_text, encoding="utf-8")
+
+    source_ref = find_source_blob(engine, document_id)
+    source_path: Path | None = None
+    if source_ref is not None:
+        source_path = export_path / f"source{_mime_to_extension(source_ref.mime_type)}"
+        source_path.write_bytes(blobs.get(source_ref.s3_key))
+
     return OcrExportResult(
         document_id=document_id,
         export_dir=str(export_path),
         markdown_path=str(md_path),
         image_count=len(image_rows),
+        source_content_id=source_ref.content_id if source_ref is not None else None,
+        source_s3_key=source_ref.s3_key if source_ref is not None else None,
+        source_path=str(source_path) if source_path is not None else None,
     )
 
 
@@ -590,6 +705,23 @@ def execute_check_ocr_duplicate(file_path: str, engine: Engine) -> OcrDuplicateC
     if row is not None:
         return OcrDuplicateCheckResult(is_duplicate=True, existing_document_id=row["document_id"])
     return OcrDuplicateCheckResult(is_duplicate=False)
+
+
+def _job_entry(
+    row: RowMapping,
+    status: OcrJobDerivedStatus,
+    blobs_by_document: Mapping[str, SourceBlobRef],
+) -> OcrJobEntry:
+    """One listing row, with its retained source blob attached when there is one."""
+    source = resolve_source_blob(row["document_id"], blobs_by_document)
+    return OcrJobEntry(
+        file_path=row["file_path"],
+        document_id=row["document_id"],
+        status=status,
+        created_at=row["created_at"].isoformat() if row["created_at"] else "",
+        source_content_id=source.content_id if source is not None else None,
+        source_s3_key=source.s3_key if source is not None else None,
+    )
 
 
 def execute_list_ocr_jobs(
@@ -613,11 +745,23 @@ def execute_list_ocr_jobs(
     derived; ``limit`` is applied last, to the *filtered* results, so
     ``--limit 10 --status errored`` returns up to 10 errored rows rather than
     filtering an arbitrary 10 unfiltered ones.
+
+    Each returned row also carries the retained original upload's
+    ``source_content_id`` / ``source_s3_key`` (owner directive 2026-09-13), or
+    ``None`` for a document with no retained blob. Those come from a second
+    keyed query — ``document_id IN (…)`` over the ids the *listed* rows resolve
+    to (:func:`source_candidate_ids`), issued once after filtering and limiting,
+    never once per row. A LEFT JOIN in the statement above would have been one
+    fewer round trip but cannot express the chunk→parent fallback without
+    rewriting ``<doc>__chunk_N`` in SQL — a second place for a rule that belongs
+    to :func:`source_lookup_ids` alone, in dialect-specific string functions
+    (the suite runs on SQLite, production on Postgres). Two queries with one rule
+    beat one query with two.
     """
     import sqlalchemy as sa
     from sax_platform.contracts.batch_jobs import batch_jobs as bj
 
-    from ocr.store import OcrJobStatus
+    from ocr.store import OcrJobStatus, get_source_blobs_for_documents
 
     derived_filter = _validate_status_filter(status_filter)
 
@@ -638,18 +782,17 @@ def execute_list_ocr_jobs(
     with engine.connect() as conn:
         rows = conn.execute(stmt).mappings().all()
 
-    jobs = [
-        OcrJobEntry(
-            file_path=row["file_path"],
-            document_id=row["document_id"],
-            status=_derive_display_status(row["ocr_status"], row["provider_status"]),
-            created_at=row["created_at"].isoformat() if row["created_at"] else "",
-        )
-        for row in rows
+    listed = [
+        (row, _derive_display_status(row["ocr_status"], row["provider_status"])) for row in rows
     ]
     if derived_filter is not None:
-        jobs = [job for job in jobs if job.status == derived_filter]
-    jobs = jobs[:limit]
+        listed = [pair for pair in listed if pair[1] == derived_filter]
+    listed = listed[:limit]
+
+    blobs_by_document = get_source_blobs_for_documents(
+        engine, source_candidate_ids(row["document_id"] for row, _ in listed)
+    )
+    jobs = [_job_entry(row, status, blobs_by_document) for row, status in listed]
     return OcrListJobsResult(jobs=jobs, total=len(jobs))
 
 
@@ -820,6 +963,30 @@ class OcrStoreActivities:
     Bound methods preserve ``__name__``, so converting the former module-level
     activity functions into methods is invisible to the workflows and to the
     by-name activity mocks in the workflow tests.
+
+    **Sync by default, async only where something is genuinely awaited.**
+    Thirteen of these sixteen are plain ``def`` and therefore run on the
+    worker's activity thread pool (``sax_platform.temporal.worker``), not on
+    its event loop. That is not a style choice: their bodies are blocking I/O —
+    a file read, a boto3 put, a query on a sync SQLAlchemy engine — and an
+    ``async def`` activity runs that on the loop thread that must also answer
+    every workflow task inside Temporal's 10-second workflow-task timeout. On
+    2026-09-14 a few thousand submissions off a Box cloud mount (~1.3 s for a
+    first read) held that thread nearly continuously and accepted workflow-task
+    throughput went to zero. A plain ``def`` body releases the GIL while it
+    blocks, so the loop stays free.
+
+    The three exceptions — ``submit_ocr_batch``, ``fetch_and_store_ocr_result``
+    and ``sweep_mistral_batches`` — await
+    :class:`~sax_platform.ocr.MistralOcr`, which is built on the Mistral SDK's
+    async client. A plain ``def`` activity has no running loop, so it cannot
+    await; these stay ``async def``. Two of them still run blocking work on the
+    loop either side of that await (an S3 ``get`` before, the DB + S3 store
+    after) — known residue, recorded as a follow-up in
+    ``development-plans/tasks/ocr-activities-off-event-loop.md``.
+
+    When adding an activity here: make it plain ``def`` unless it truly awaits,
+    and a plain ``def`` body must never touch asyncio primitives.
     """
 
     def __init__(self, engine: Engine, blobs: S3Blobs, mistral: MistralOcr) -> None:
@@ -828,10 +995,17 @@ class OcrStoreActivities:
         self._mistral = mistral
 
     @activity.defn
-    async def read_and_store_file_content(self, file_path: str) -> FileContentRef:
-        """Activity: read a file and store its bytes (S3-backed)."""
-        logger.info("Reading and storing file: %s", file_path)
-        return execute_read_and_store_file(file_path, self._engine, self._blobs)
+    async def read_and_store_file_content(self, input: OcrReadStoreInput) -> FileContentRef:
+        """Activity: read a file and store its bytes (S3-backed), linked to its document."""
+        logger.info(
+            "Reading and storing file: %s (document_id=%s)", input.file_path, input.document_id
+        )
+        return execute_read_and_store_file(
+            input.file_path,
+            self._engine,
+            self._blobs,
+            document_id=input.document_id,
+        )
 
     @activity.defn
     async def split_file_into_chunks(self, input: OcrSplitInput) -> SplitResult:
@@ -949,19 +1123,32 @@ class OcrStoreActivities:
 
     @activity.defn
     async def mark_ocr_for_removal(self, document_id: str) -> OcrMarkResult:
-        """Activity: set marked_for_removal=True on an OCR document."""
+        """Activity: set marked_for_removal=True on an OCR document.
+
+        Also reports the document's retained source blob (owner directive
+        2026-09-13). The lookup happens here, not in the CLI, because
+        application reads go through Temporal (Architecture Principle 8).
+        """
         from ocr.store import mark_ocr_for_removal as _mark
 
         found = _mark(self._engine, document_id)
-        return OcrMarkResult(document_id=document_id, found=found)
+        return build_mark_result(
+            document_id, found=found, source=find_source_blob(self._engine, document_id)
+        )
 
     @activity.defn
     async def clear_ocr_removal_mark(self, document_id: str) -> OcrMarkResult:
-        """Activity: set marked_for_removal=False on an OCR document."""
+        """Activity: set marked_for_removal=False on an OCR document.
+
+        Reports the retained source blob on the same terms as
+        ``mark_ocr_for_removal``.
+        """
         from ocr.store import clear_ocr_removal_mark as _clear
 
         found = _clear(self._engine, document_id)
-        return OcrMarkResult(document_id=document_id, found=found)
+        return build_mark_result(
+            document_id, found=found, source=find_source_blob(self._engine, document_id)
+        )
 
     @activity.defn
     async def list_ocr_jobs(self, input: OcrListJobsInput) -> OcrListJobsResult:
