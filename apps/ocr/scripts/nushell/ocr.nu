@@ -177,7 +177,7 @@ export def export [
     temporal-execute "OcrExportWorkflow" $input
 }
 
-# Mark a document for removal (soft-delete).
+# Flag a document as marked for removal. Nothing is deleted.
 @example "mark a document for removal" { ocr mark a1b2c3d4-5678-90ab-cdef-1234567890ab }
 export def mark [
     document_id: string            # Document to mark

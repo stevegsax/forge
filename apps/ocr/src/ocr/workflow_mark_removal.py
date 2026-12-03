@@ -4,8 +4,11 @@ OcrMarkForRemovalWorkflow sets marked_for_removal=True on a document.
 OcrClearRemovalMarkWorkflow sets marked_for_removal=False on a document.
 
 Both are composable as child workflows and operate on one document
-per invocation. A separate periodic workflow handles actual deletion
-of marked documents.
+per invocation. The mark is a flag only: nothing deletes a marked
+document (the planned cleanup workflow was withdrawn by owner ruling,
+2026-12-03 — development-plans/tasks/ocr-marked-document-cleanup.md).
+Its effects are the ``ocr list marked`` filter and that a marked result
+no longer counts as a duplicate at submit.
 """
 
 from __future__ import annotations

@@ -700,7 +700,13 @@ def export_cmd(document_id: str, output_dir: str, temporal_address: str | None) 
     "override that is not that environment's server is refused.",
 )
 def mark_cmd(document_id: str, temporal_address: str | None) -> None:
-    """Mark a document for removal (soft-delete; a periodic workflow deletes it)."""
+    """Flag a document as marked for removal. Nothing is deleted.
+
+    The mark is a flag only: no workflow acts on it, and the document's text,
+    images and stored upload all stay. A marked document appears under
+    "ocr list marked", and re-submitting the same file runs OCR again instead
+    of matching the old result. "ocr unmark" clears the flag.
+    """
     from ocr.models import OcrMarkInput
 
     wf_input = OcrMarkInput(document_id=document_id)
