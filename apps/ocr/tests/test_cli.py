@@ -11,6 +11,7 @@ body is covered too, not just the pass-through from each command.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -378,6 +379,73 @@ class TestListCommand:
 
         assert result.exit_code == EXIT_INFRASTRUCTURE_ERROR
         assert "Error: boom" in result.output
+
+
+class TestListMarkedCommand:
+    """``ocr list [marked]``: the optional positional keyword selects only the
+    rows marked for removal (R6)."""
+
+    def test_marked_keyword_sends_marked_only(self, cli_runner: CliRunner) -> None:
+        list_result = OcrListJobsResult(jobs=[], total=0)
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(list_result)
+            result = cli_runner.invoke(main, ["list", "marked"])
+
+        assert result.exit_code == 0
+        call_args, call_kwargs = mock_start.call_args
+        assert call_args[0] == "OcrListJobsWorkflow"
+        wf_input = call_args[1]
+        assert wf_input.marked_only is True
+        # The keyword alone leaves the other two inputs at their defaults.
+        assert wf_input.limit == 50
+        assert wf_input.status_filter == ""
+        assert call_kwargs["workflow_id"].startswith("ocr-list-")
+
+    def test_plain_list_sends_marked_only_false(self, cli_runner: CliRunner) -> None:
+        list_result = OcrListJobsResult(jobs=[], total=0)
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(list_result)
+            result = cli_runner.invoke(main, ["list"])
+
+        assert result.exit_code == 0
+        wf_input = mock_start.call_args[0][1]
+        assert wf_input.marked_only is False
+
+    def test_options_without_keyword_send_marked_only_false(self, cli_runner: CliRunner) -> None:
+        list_result = OcrListJobsResult(jobs=[], total=0)
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(list_result)
+            result = cli_runner.invoke(main, ["list", "--limit", "5", "--status", "succeeded"])
+
+        assert result.exit_code == 0
+        wf_input = mock_start.call_args[0][1]
+        assert wf_input.marked_only is False
+        assert wf_input.limit == 5
+        assert wf_input.status_filter == "succeeded"
+
+    def test_marked_composes_with_limit_and_status(self, cli_runner: CliRunner) -> None:
+        list_result = OcrListJobsResult(jobs=[], total=0)
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(list_result)
+            result = cli_runner.invoke(
+                main, ["list", "marked", "--limit", "5", "--status", "succeeded"]
+            )
+
+        assert result.exit_code == 0
+        wf_input = mock_start.call_args[0][1]
+        assert wf_input.marked_only is True
+        assert wf_input.limit == 5
+        assert wf_input.status_filter == "succeeded"
+
+    def test_unknown_keyword_is_a_usage_error_and_starts_no_workflow(
+        self, cli_runner: CliRunner
+    ) -> None:
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(OcrListJobsResult(jobs=[], total=0))
+            result = cli_runner.invoke(main, ["list", "bogus"])
+
+        assert result.exit_code == 2
+        mock_start.assert_not_called()
 
 
 class TestListCommandSourceFields:
@@ -1438,3 +1506,90 @@ class TestDbChangeCommand:
 
         assert result.exit_code == 0, result.output
         assert (tmp_path / "0001-no-env-needed" / "change-1.sql").exists()
+
+
+# ---------------------------------------------------------------------------
+# Log-file isolation: a CLI invocation under the suite's default environment
+# ---------------------------------------------------------------------------
+
+
+class TestCliLogFileIsolation:
+    """A CLI command run by the suite never touches a log file in the XDG state dir.
+
+    ``XDG_STATE_HOME`` is pointed at ``tmp_path`` only so a creation would be
+    observable (and would land somewhere disposable); the two isolation tests set
+    nothing else log-related. The third test is the control: asked for a log
+    directory, the same invocation does attach a file handler there, so the
+    isolation tests are not passing merely because logging setup was never reached.
+    """
+
+    @pytest.fixture
+    def ocr_logger(self) -> Iterator[logging.Logger]:
+        """The global ``ocr`` logger, with its handler list restored on teardown."""
+        logger = logging.getLogger("ocr")
+        before = list(logger.handlers)
+        try:
+            yield logger
+        finally:
+            for handler in logger.handlers:
+                if handler not in before:
+                    handler.close()
+            logger.handlers[:] = before
+
+    @staticmethod
+    def _invoke_list(cli_runner: CliRunner) -> None:
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(OcrListJobsResult(jobs=[], total=0))
+            result = cli_runner.invoke(main, ["list"])
+        assert result.exit_code == 0, result.output
+
+    def test_default_invocation_creates_nothing_under_xdg_state_home(
+        self,
+        cli_runner: CliRunner,
+        ocr_logger: logging.Logger,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        state_home = tmp_path / "state"
+        state_home.mkdir()
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+
+        self._invoke_list(cli_runner)
+
+        assert not (state_home / "ocr").exists()
+        assert list(state_home.iterdir()) == []
+
+    def test_default_invocation_attaches_no_file_handler(
+        self,
+        cli_runner: CliRunner,
+        ocr_logger: logging.Logger,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+        self._invoke_list(cli_runner)
+
+        file_handlers = [h for h in ocr_logger.handlers if isinstance(h, logging.FileHandler)]
+        assert file_handlers == []
+
+    def test_explicit_log_dir_attaches_a_file_handler_there(
+        self,
+        cli_runner: CliRunner,
+        ocr_logger: logging.Logger,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        log_dir = tmp_path / "logs"
+        state_home = tmp_path / "state"
+        state_home.mkdir()
+        monkeypatch.setenv("OCR_LOG_DIR", str(log_dir))
+        monkeypatch.setenv("XDG_STATE_HOME", str(state_home))
+
+        self._invoke_list(cli_runner)
+
+        file_handlers = [h for h in ocr_logger.handlers if isinstance(h, logging.FileHandler)]
+        assert len(file_handlers) == 1
+        assert Path(file_handlers[0].baseFilename) == (log_dir / "ocr.log").resolve()
+        assert (log_dir / "ocr.log").is_file()
+        assert list(state_home.iterdir()) == []

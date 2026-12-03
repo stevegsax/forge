@@ -57,7 +57,7 @@ from ocr.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Collection, Iterable, Mapping
 
     from sax_platform.contracts.s3_blobs import S3Blobs
     from sax_platform.ocr import ExtractedImage, MistralOcr
@@ -563,6 +563,19 @@ def source_lookup_ids(document_id: str) -> tuple[str, ...]:
     return (document_id, match.group("parent"))
 
 
+def is_marked_for_removal(document_id: str, marked_ids: Collection[str]) -> bool:
+    """Whether *document_id* counts as marked for removal, given the marked ids.
+
+    The mark lives on ``ocr_results`` keyed by document id, and chunk results are
+    deleted after reassembly, so a chunk job row (``<doc>__chunk_N``) is marked when
+    its parent is: the candidates are :func:`source_lookup_ids`, the single home of
+    the chunk→parent rule. An empty id is never marked.
+    """
+    if not document_id:
+        return False
+    return any(candidate in marked_ids for candidate in source_lookup_ids(document_id))
+
+
 def source_candidate_ids(document_ids: Iterable[str]) -> tuple[str, ...]:
     """Every id worth querying for the source blobs of *document_ids*, deduplicated.
 
@@ -725,7 +738,7 @@ def _job_entry(
 
 
 def execute_list_ocr_jobs(
-    engine: Engine, *, limit: int = 50, status_filter: str = ""
+    engine: Engine, *, limit: int = 50, status_filter: str = "", marked_only: bool = False
 ) -> OcrListJobsResult:
     """List OCR submissions: OCR's own status table joined to the platform batch_jobs.
 
@@ -746,6 +759,13 @@ def execute_list_ocr_jobs(
     ``--limit 10 --status errored`` returns up to 10 errored rows rather than
     filtering an arbitrary 10 unfiltered ones.
 
+    ``marked_only``, when true, keeps only rows whose document is marked for
+    removal (:func:`is_marked_for_removal` — a chunk row counts when its parent is
+    marked). The mark lives on ``ocr_results``, so it costs one extra query
+    (:func:`~ocr.store.get_marked_document_ids`), issued only when ``marked_only``
+    is set. It composes with ``status_filter`` (both apply), and ``limit`` is
+    still applied last, to the rows both filters kept.
+
     Each returned row also carries the retained original upload's
     ``source_content_id`` / ``source_s3_key`` (owner directive 2026-09-13), or
     ``None`` for a document with no retained blob. Those come from a second
@@ -761,7 +781,11 @@ def execute_list_ocr_jobs(
     import sqlalchemy as sa
     from sax_platform.contracts.batch_jobs import batch_jobs as bj
 
-    from ocr.store import OcrJobStatus, get_source_blobs_for_documents
+    from ocr.store import (
+        OcrJobStatus,
+        get_marked_document_ids,
+        get_source_blobs_for_documents,
+    )
 
     derived_filter = _validate_status_filter(status_filter)
 
@@ -787,6 +811,11 @@ def execute_list_ocr_jobs(
     ]
     if derived_filter is not None:
         listed = [pair for pair in listed if pair[1] == derived_filter]
+    if marked_only:
+        marked_ids = get_marked_document_ids(engine)
+        listed = [
+            pair for pair in listed if is_marked_for_removal(pair[0]["document_id"], marked_ids)
+        ]
     listed = listed[:limit]
 
     blobs_by_document = get_source_blobs_for_documents(
@@ -1157,6 +1186,7 @@ class OcrStoreActivities:
             self._engine,
             limit=input.limit,
             status_filter=input.status_filter,
+            marked_only=input.marked_only,
         )
 
     @activity.defn

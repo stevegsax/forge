@@ -13,6 +13,7 @@ from ocr.store import (
     find_ocr_result_by_file_path,
     find_ocr_result_by_hash,
     get_file_content,
+    get_marked_document_ids,
     get_ocr_image,
     get_ocr_images,
     get_ocr_job_status,
@@ -179,6 +180,62 @@ class TestRemovalMark:
         assert clear_ocr_removal_mark(engine, "doc-mark") is True
         assert get_ocr_result(engine, "doc-mark")["marked_for_removal"] is False
         assert clear_ocr_removal_mark(engine, "no-such-doc") is False
+
+
+def _save_result(engine, document_id: str) -> None:
+    """Insert a minimal ``ocr_results`` row (unmarked, as ``save_ocr_result`` leaves it)."""
+    save_ocr_result(
+        engine,
+        document_id=document_id,
+        file_path=f"/{document_id}.pdf",
+        text="t",
+        model_name="m",
+        input_tokens=0,
+        output_tokens=0,
+        batch_id="b",
+        workflow_id="wf",
+    )
+
+
+class TestGetMarkedDocumentIds:
+    """``get_marked_document_ids``: the ids of every result row marked for removal (R2)."""
+
+    def test_empty_store_returns_empty_frozenset(self, store_engine) -> None:
+        result = get_marked_document_ids(store_engine)
+
+        assert result == frozenset()
+        assert isinstance(result, frozenset)
+
+    def test_no_marked_rows_returns_empty_frozenset(self, store_engine) -> None:
+        engine = store_engine
+        _save_result(engine, "doc-plain-1")
+        _save_result(engine, "doc-plain-2")
+
+        assert get_marked_document_ids(engine) == frozenset()
+
+    def test_returns_every_marked_id_and_excludes_unmarked(self, store_engine) -> None:
+        engine = store_engine
+        for doc_id in ("doc-m1", "doc-m2", "doc-keep"):
+            _save_result(engine, doc_id)
+        mark_ocr_for_removal(engine, "doc-m1")
+        mark_ocr_for_removal(engine, "doc-m2")
+
+        result = get_marked_document_ids(engine)
+
+        assert result == frozenset({"doc-m1", "doc-m2"})
+        assert isinstance(result, frozenset)
+
+    def test_cleared_mark_drops_out(self, store_engine) -> None:
+        engine = store_engine
+        _save_result(engine, "doc-a")
+        _save_result(engine, "doc-b")
+        mark_ocr_for_removal(engine, "doc-a")
+        mark_ocr_for_removal(engine, "doc-b")
+        assert get_marked_document_ids(engine) == frozenset({"doc-a", "doc-b"})
+
+        clear_ocr_removal_mark(engine, "doc-a")
+
+        assert get_marked_document_ids(engine) == frozenset({"doc-b"})
 
 
 class TestFileContentBlob:

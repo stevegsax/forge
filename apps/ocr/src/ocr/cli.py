@@ -607,6 +607,7 @@ def submit_cmd(
 
 
 @main.command("list")
+@click.argument("keyword", required=False, type=click.Choice(["marked"]))
 @click.option("--limit", default=50, show_default=True, type=int)
 @click.option(
     "--status",
@@ -621,11 +622,21 @@ def submit_cmd(
     help="Temporal server address. Derived from FORGE_ENV when unset; an "
     "override that is not that environment's server is refused.",
 )
-def list_cmd(limit: int, status_filter: str, temporal_address: str | None) -> None:
-    """List OCR submissions with status (ocr_job_status ⋈ batch_jobs)."""
+def list_cmd(
+    keyword: str | None, limit: int, status_filter: str, temporal_address: str | None
+) -> None:
+    """List OCR submissions with status (ocr_job_status ⋈ batch_jobs).
+
+    Give the optional keyword ``marked`` (``ocr list marked``) to show only rows
+    whose document is marked for removal; a chunk row counts when its parent
+    document is marked. It combines with ``--status`` and ``--limit``, and
+    ``--limit`` applies after both filters.
+    """
     from ocr.models import OcrListJobsInput
 
-    wf_input = OcrListJobsInput(limit=limit, status_filter=status_filter)
+    wf_input = OcrListJobsInput(
+        limit=limit, status_filter=status_filter, marked_only=keyword == "marked"
+    )
     try:
         result = asyncio.run(
             _start_and_wait(

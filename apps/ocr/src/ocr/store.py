@@ -322,6 +322,14 @@ def clear_ocr_removal_mark(engine: Engine, document_id: str) -> bool:
         return result.rowcount > 0
 
 
+def get_marked_document_ids(engine: Engine) -> frozenset[str]:
+    """The ``document_id`` of every OCR result currently marked for removal."""
+    t = _OCR_RESULTS_TABLE
+    stmt = sa.select(t.c.document_id).where(t.c.marked_for_removal == sa.true())
+    with engine.connect() as conn:
+        return frozenset(conn.execute(stmt).scalars())
+
+
 def get_ocr_results_missing_hash(engine: Engine) -> list[dict[str, Any]]:
     """Return OCR results that have a file_path but no file_hash."""
     t = _OCR_RESULTS_TABLE

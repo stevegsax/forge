@@ -54,6 +54,24 @@ def forge_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def ocr_log_dir_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Disable file logging (``OCR_LOG_DIR=""``) for every test.
+
+    The ocr CLI group callback runs ``setup_logging("ocr", console=True)`` on
+    every command, and with no override ``sax_platform.logging.get_log_dir``
+    resolves to the real ``$XDG_STATE_HOME/ocr/`` (or ``~/.local/state/ocr/``)
+    — so every CLI test attached a rotating file handler on the operator's live
+    ``ocr.log``, and that handler stayed on the ``ocr`` logger for every later
+    test in the process. The empty string is the documented
+    disable-file-logging value (``get_log_dir`` returns ``None`` for it).
+    Applied unconditionally, unlike the service fixtures: a log file is not a
+    service, and an e2e run must not append to the operator's log either.
+    Tests exercising the file handler itself set their own ``OCR_LOG_DIR``.
+    """
+    monkeypatch.setenv("OCR_LOG_DIR", "")
+
+
+@pytest.fixture(autouse=True)
 def forge_db_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     """Point every test at an isolated SQLite store via ``FORGE_DB_URL``.
 

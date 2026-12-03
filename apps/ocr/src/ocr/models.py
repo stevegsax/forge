@@ -435,6 +435,13 @@ class OcrListJobsInput(BaseModel):
             "Filter by derived aggregate status (processing, succeeded, errored, unknown)."
         ),
     )
+    marked_only: bool = Field(
+        default=False,
+        description=(
+            "Keep only rows whose document (or, for a chunk, its parent document) "
+            "is marked for removal. Composes with status_filter; limit applies last."
+        ),
+    )
 
 
 class OcrListJobsResult(BaseModel):

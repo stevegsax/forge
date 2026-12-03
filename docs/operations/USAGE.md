@@ -304,6 +304,7 @@ OCR is a separate workspace app with its own worker on `ocr-task-queue` and its 
 ```bash
 uv run --package ocr ocr submit /data/doc.pdf   # start-only; echoes the workflow id
 uv run --package ocr ocr list                   # submissions with status
+uv run --package ocr ocr list marked            # only rows marked for removal
 uv run --package ocr ocr export <document_id>   # write text + images to disk
 ```
 
