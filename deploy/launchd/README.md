@@ -58,6 +58,44 @@ alone: it re-pins the checkout and restarts the workers. Re-run the
 installer only to change a job definition (identities, environment,
 `KeepAlive`) — see [Changing a plist](#changing-a-plist-worker-identities-environment-keepalive).
 
+## Log rotation
+
+Each agent's log (`<agent>.log`, the plist's `StandardOutPath` and
+`StandardErrorPath`) rolls over at 10 MB and keeps 5 backups, the same plan
+as the workers' Python file handler. launchd opens that file itself and
+hands it to `run-worker.sh`, so it cannot be rotated from outside: an open
+file follows a rename. Instead, `run-worker.sh` asks `lsof` which file its
+stdout is, then sends the worker's stdout and stderr through a pipe into
+`rotate-log.zsh`, which appends to that same path. When the next line would
+take the log past 10 MB, the writer renames `<agent>.log` to
+`<agent>.log.1` (shifting older backups up to `<agent>.log.5` and deleting
+the oldest), then starts a new `<agent>.log`. The worker is still the
+process launchd tracks, so `SIGTERM` reaches it as before.
+
+- **Activation.** The log path is read from the open file, not from the
+  plist, so `make prod-deploy REF=<ref>` alone activates rotation. No
+  reinstall is needed. The first line of each worker start says
+  `run-worker.sh: rotating <path> at 10485760 bytes, keeping 5 backups`.
+- **Fallback.** If `rotate-log.zsh` is missing or not executable, if stdout
+  and stderr are not one regular file (a terminal, for example), if `lsof`
+  cannot name the file, or if the shell cannot open the pipe, the worker
+  starts unrotated, exactly as before, and a line beginning
+  `run-worker.sh: log rotation off:` says why. If the writer exits early, a
+  `cat` behind it copies the rest of the output to the log unrotated, so
+  the worker never writes into a pipe that nobody reads.
+- **Writer failures.** If the writer cannot open, write or rename the log
+  (a full disk, permissions), it reports once, giving the operation, the
+  path and the errno symbol, and drops output until a write succeeds again.
+  It keeps reading the whole time, so the worker never blocks. After a
+  rollover that report lands in whichever backup now holds the file
+  launchd opened (`<agent>.log.1` or older), not in `<agent>.log`.
+- **Truncating in place still works.** The writer re-reads the file size
+  before every rollover, so `: > <agent>.log` is honoured.
+- **Process group.** When `/usr/bin/perl` is present, the writer runs in
+  its own process group. When a job's main process exits, launchd kills
+  whatever is left in the job's process group; the separate group lets the
+  writer finish copying the worker's last output (a crash traceback) first.
+
 ## Environment guard (T0.9)
 
 Every worker must declare which environment it targets — there is no

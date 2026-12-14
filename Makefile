@@ -191,7 +191,7 @@ workers-status:
 # contradicted by a stale value inside dev.env. Crash-safe: the session is created with
 # remain-on-exit on (a crashed worker leaves a dead pane holding the final
 # output instead of vaporizing the session and its scrollback) and the pane
-# output is tee'd to a persistent log, so post-mortems survive both crashes
+# output is copied to a persistent, size-rotated log, so post-mortems survive both crashes
 # and kill-session. The FORGE_ENV guard + namespace coherence check abort a
 # misconfigured profile (exit 78); the recipe distinguishes running / crashed
 # / died-at-startup instead of leaving a silently vanished session.
@@ -200,8 +200,17 @@ WORKER ?= ocr
 DEV_PROFILE = $${XDG_CONFIG_HOME:-$$HOME/.config}/forge/envs/dev.env
 DEV_WORKER_LOG = $${XDG_STATE_HOME:-$$HOME/.local/state}/forge/logs/dev-$(WORKER)-worker.log
 DEV_WORKER_CMD = $(if $(filter ocr,$(WORKER)),uv run --package ocr ocr worker,uv run $(WORKER) worker)
+# The dev log rotates on the launchd workers' plan through the same writer
+# (owner directive 2026-12-14, "include the dev lane logs too"): rotate-log.zsh
+# --tee appends to DEV_WORKER_LOG, rolling it over by size, and copies the
+# stream to the pane. The size and count are read out of run-worker.sh — their
+# one shell-side statement — so the two lanes cannot drift apart.
+ROTATE_LOG = $(CURDIR)/deploy/launchd/rotate-log.zsh
+ROTATE_LOG_MAX_BYTES = $(shell sed -n 's/^LOG_MAX_BYTES=\([0-9][0-9]*\).*/\1/p' deploy/launchd/run-worker.sh)
+ROTATE_LOG_BACKUP_COUNT = $(shell sed -n 's/^LOG_BACKUP_COUNT=\([0-9][0-9]*\).*/\1/p' deploy/launchd/run-worker.sh)
 dev-worker:
 	@test -f "$(DEV_PROFILE)" || { echo "no dev profile at $(DEV_PROFILE) — copy deploy/launchd/envs/dev.env.example there"; exit 1; }
+	@test -n "$(ROTATE_LOG_MAX_BYTES)" && test -n "$(ROTATE_LOG_BACKUP_COUNT)" || { echo "cannot read LOG_MAX_BYTES / LOG_BACKUP_COUNT from deploy/launchd/run-worker.sh — the dev log would not rotate"; exit 1; }
 	@if tmux has-session -t dev-$(WORKER)-worker 2>/dev/null; then \
 		if tmux list-panes -t dev-$(WORKER)-worker -F '#{pane_dead}' | grep -q 1; then \
 			echo "dev-$(WORKER)-worker CRASHED earlier — the dead pane holds the final output:"; \
@@ -214,7 +223,7 @@ dev-worker:
 	else \
 		mkdir -p "$$(dirname "$(DEV_WORKER_LOG)")"; \
 		tmux new-session -d -s dev-$(WORKER)-worker \
-			'set -a; . "$${XDG_CONFIG_HOME:-$$HOME/.config}/forge/envs/dev.env"; set +a; export FORGE_ENV=dev FORGE_WORKER_IDENTITY=dev-$(WORKER)-worker; $(DEV_WORKER_CMD) 2>&1 | tee -a "$(DEV_WORKER_LOG)"' \; \
+			'set -a; . "$${XDG_CONFIG_HOME:-$$HOME/.config}/forge/envs/dev.env"; set +a; export FORGE_ENV=dev FORGE_WORKER_IDENTITY=dev-$(WORKER)-worker; $(DEV_WORKER_CMD) 2>&1 | { "$(ROTATE_LOG)" --tee "$(DEV_WORKER_LOG)" $(ROTATE_LOG_MAX_BYTES) $(ROTATE_LOG_BACKUP_COUNT) || cat; }' \; \
 			set-option -t dev-$(WORKER)-worker remain-on-exit on; \
 		sleep 3; \
 		if ! tmux has-session -t dev-$(WORKER)-worker 2>/dev/null; then \

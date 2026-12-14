@@ -99,7 +99,7 @@ make dev-worker WORKER=ocr       # ocr worker, forge-dev (WORKER defaults to ocr
 make dev-worker WORKER=pbook     # pbook worker, forge-dev
 ```
 
-`make dev-worker` starts a detached, crash-safe tmux session named `dev-<worker>-worker`: `remain-on-exit` is on, so a crashed worker leaves a dead pane holding its final output instead of vaporizing the session, and the pane is tee'd to `$XDG_STATE_HOME/forge/logs/dev-<worker>-worker.log`. It refuses to clobber a crashed session — use `make dev-worker-restart WORKER=<name>`, which kills the session (dead pane included) and starts fresh.
+`make dev-worker` starts a detached, crash-safe tmux session named `dev-<worker>-worker`: `remain-on-exit` is on, so a crashed worker leaves a dead pane holding its final output instead of vaporizing the session, and the worker's output is copied both to the pane and to `$XDG_STATE_HOME/forge/logs/dev-<worker>-worker.log`. That log rotates on the production plan (10 MB, 5 backups, `dev-<worker>-worker.log.1` … `.5`) through the same `rotate-log.zsh` in `--tee` mode, which also copies the output to the pane; see [Log files](#log-files). A session started before this change keeps its unrotated `tee` until it is restarted. It refuses to clobber a crashed session — use `make dev-worker-restart WORKER=<name>`, which kills the session (dead pane included) and starts fresh.
 
 **A functional lane needs the forge worker even for pure-OCR flows.** ocr's ledger writes (`persist_block` → `forge-task-queue`) are cross-queue activity calls, so with only a dev ocr worker running, an OCR submission blocks at its first ledger persist and the tracker cannot route hints (the live job has no routable `batch_jobs` row — the tracker logs a warning and skips it). Start the pair.
 
@@ -192,6 +192,15 @@ launchctl enable gui/$UID/<label>          # the fix
 ```
 
 Three labels are disabled today: `com.saxcapital.pbook-worker` (deliberate, pending the pbook credential rotation) and the retired `com.saxcapital.forge-stack` and `com.saxcapital.db-backup` (D104).
+
+## Log files
+
+Every worker writes two logs under `$XDG_STATE_HOME`, and both roll over at 10 MB with 5 backups (`<name>.log.1` is the newest backup, `<name>.log.5` the oldest):
+
+- **The Python file handler's log** (for the ocr worker, `ocr/ocr.log`), rotated by `sax_platform.logging`.
+- **The console log** in `forge/logs/`: everything the worker prints to stdout and stderr, uncaught tracebacks included. For a production worker this is the launchd agent's `<agent>.log`; for a dev worker it is `dev-<worker>-worker.log`. Both are rotated by `deploy/launchd/rotate-log.zsh`, which `run-worker.sh` (production) and `make dev-worker` (dev, in `--tee` mode so the tmux pane still shows the output) put in front of the file.
+
+Production rotation is activated by `make prod-deploy` alone; no reinstall of the launchd agents is needed. If rotation cannot be set up, the worker starts unrotated and its log says so in a line beginning `run-worker.sh: log rotation off:`. The mechanism, the fallback, and how write failures are reported are in [deploy/launchd/README.md](../../deploy/launchd/README.md#log-rotation).
 
 ## The OCR tracker
 
