@@ -1,6 +1,6 @@
 # Rotate the launchd worker logs
 
-**Status:** IMPLEMENTED 2026-12-14 — gates green; deploy and close-out recorded below
+**Status:** IMPLEMENTED 2026-12-14 — gates green; deployed (see the last Development Note); close-out (ST5) owed
 **Last updated:** 2026-12-14
 
 ## Problem
@@ -287,3 +287,34 @@ writer's own failure reports go to the file launchd opened, which after a
 rollover is a backup; an aged-out backup can stay open until the worker
 restarts; after a crash restart two writers can briefly write the same
 log; an unterminated line is held in memory without a cap.
+
+### 2026-12-14 — Committed, pushed, deployed; dev workers restarted
+
+By owner direction ("commit, push and deploy when the gates pass";
+"restart the dev workers after the deploy"). Written after the commit, so
+this note is not in `9f13833`.
+
+- **Commit** `9f13833` on `main`, pushed; `HEAD` and `origin/main` both
+  `9f13833`. The writer is committed with mode 100755.
+- **Pre-deploy check:** 0 running workflows on `forge-prod`.
+- **Deploy:** `make prod-deploy REF=9f13833` EXIT=0. Afterwards the prod
+  checkout was at `9f13833` and clean; launchd listed the three worker
+  labels with pids and last exit 0; both task queues listed pollers at
+  `prod-<role>@9f13833`; the forge and ocr workers logged the schema
+  verified at 004.
+- **Rotation engaged on production:** each of `forge-worker-1.log`,
+  `forge-worker-2.log` and `ocr-worker.log` gained one `run-worker.sh:
+  rotating …` line and no `log rotation off` line, and three
+  `rotate-log.zsh <log> 10485760 5` processes were running. This is the
+  first run under real launchd: the start path works. No log has reached
+  10 MB, so no rollover has happened under launchd yet, and what launchd
+  does to the writer when it stops a worker is still unobserved.
+- **Dev lane:** 0 running workflows on `forge-dev`; `make
+  dev-worker-restart` for forge and ocr, both EXIT=0. Both panes alive,
+  pollers at `dev-<role>-worker@9f13833-dirty`, two `rotate-log.zsh --tee`
+  processes running, and the panes showing worker output.
+- **First real rollover:** the dev ocr log was 53,402,091 bytes before the
+  restart; afterwards `dev-ocr-worker.log.1` is that size and
+  `dev-ocr-worker.log` is new — R4 (an oversized existing log rolls at the
+  first write) observed on a real worker. The dev forge log, under the
+  limit, was appended to.

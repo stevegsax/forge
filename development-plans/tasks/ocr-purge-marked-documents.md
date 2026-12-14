@@ -800,3 +800,13 @@ that the notes above name the wrong file when they speak of rotation.
 So "the worker log … which the rotation will eventually push out" is true
 of `ocr.log` and not of the launchd log, whose retention is unbounded and
 unmanaged instead. Both remain host-local files with no offsite copy.
+
+### 2026-12-14 — The launchd log now rotates too
+
+The correction note above says of `ocr-worker.log` that "Nothing in the
+repo rotates it" and that its retention is unbounded. That was true when
+written and is no longer: since `9f13833`
+([launchd-worker-log-rotation.md](launchd-worker-log-rotation.md)) the
+launchd log rolls over at 10 MB with 5 backups, like `ocr.log`. Both
+copies of the purge records are therefore now bounded by rotation, and
+neither has an offsite copy.
