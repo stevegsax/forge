@@ -595,3 +595,103 @@ questions the owner has now ruled.
 **Close-out still owed** (ST5): the Background section's as-shipped revisit
 and the handoff sweep. No changelog row is added, following the other
 `ocr-*.md` task files, none of which has one.
+
+### 2026-12-14 — Committed, pushed, deployed; first runs on the dev lane
+
+By owner direction ("Commit, push, deploy, and perform a dry-run against
+dev"). This note is written after the commit, so it is not in `e7b1884`.
+
+- **Commit** `e7b1884` on `main`, pushed; `git rev-parse` gave `e7b1884` for
+  both `HEAD` and `origin/main` after the push.
+- **Pre-deploy in-flight check:** `temporal workflow count --query
+  'ExecutionStatus="Running"'` on `127.0.0.1:7243` namespace `forge-prod`
+  returned 0.
+- **Deploy:** `make prod-deploy REF=e7b1884` EXIT=0. Afterwards the prod
+  checkout was at `e7b1884` with a clean status, three worker processes ran
+  from it, both task queues listed pollers at `prod-<role>@e7b1884` with no
+  `-dirty`, and the ocr worker logged "OCR schema verified at 004". The
+  `@5e4dc3c` pollers still listed were the drained workers' entries ageing
+  out (their last-access age matched the time since the restart).
+- **Dev lane:** `make dev-worker-restart WORKER=ocr`; the queue then listed
+  `dev-ocr-worker@e7b1884-dirty` (dirty by design: the lane runs the live
+  tree, which holds an unrelated untracked file).
+- **Dry run on dev:** `uv run --package ocr ocr --env dev purge --dry-run`
+  EXIT=0 — "0 document(s) marked — planned 0, purged 0, skipped 0, failed
+  0". Dev had no marked document (`list marked` total 0, of 4141 job
+  lines), so this run exercised the CLI, the workflow start and the listing
+  activity on a real worker, and **no per-document path**: no plan
+  activity, no log record, no count.
+- **Diagnose on dev:** `uv run --package ocr ocr --env dev diagnose` exited
+  1 with one finding: a source row with no document id
+  (`ocr_file_content_blobs` id `1eb04ad1-16aa-46dd-9c68-b08f49910f09`). The
+  dev worker log carried the run's summary line. First real run of that
+  command; the finding itself has not been investigated.
+
+**Still never exercised on a real worker:** the per-document plan and purge
+activities, the intent, completion and error log records, any stored-file
+delete, and every production path. Nothing has been purged anywhere.
+
+### 2026-12-14 — Dry run on dev with one marked document
+
+By owner direction ("go ahead. The data in dev is disposable and can be
+recreated."). Dev worker `dev-ocr-worker@e7b1884-dirty`.
+
+- `ocr --env dev mark 7535aae8-00d9-460c-8df9-74a10e934cbd` — found. The
+  document is a 21-chunk PDF; `list marked` then returned 21 job lines, all
+  of that one document.
+- `ocr --env dev purge --dry-run --json` EXIT=0 — one `planned` outcome
+  carrying the file path, with counts: 21 job lines, 1 image row, 1 source
+  row, 21 request copies, 1 image file, 1 source file, 0 chunk text rows.
+  The 21 job lines agree with the independent `list marked` count, which is
+  the chunk rule working on real data.
+- The dev worker log gained one `ocr_purge_planned` line. Its JSON parsed
+  and carried the document id, the file path, the same counts, 21
+  request-copy keys, 1 image key and 1 source key. The log holds no
+  `ocr_purge_intent`, `ocr_purge_completed` or `ocr_purge_delete_failed`
+  line (searched with `rg`), so nothing was deleted.
+- `ocr --env dev unmark` — found; `list marked` total back to 0 and `list
+  all` total still 4141.
+
+This is the first run of the per-document plan activity and of a purge log
+record on a real worker. Still never run on a real worker: the real purge
+(`--yes`), every stored-file delete, the intent, completion and error
+records, and anything on production.
+
+### 2026-12-14 — First real purge: one document on dev
+
+By owner direction ("run a real purge of one marked document on dev"). Dev
+worker `dev-ocr-worker@e7b1884-dirty`; the dev bucket is
+`saxcapital-forge-blobs-dev` on the local MinIO (`localhost:9000`), not AWS.
+
+**Before.** `list marked` total 0; marked
+`7535aae8-00d9-460c-8df9-74a10e934cbd` (21 chunks); `list marked` then
+showed 21 job lines, all of that document. A dry run planned 21 job lines,
+1 image row, 1 source row, 21 request copies, 1 image file, 1 source file.
+A read-only HEAD of each of the 23 keys named by the dry run's log record
+found all 23 present.
+
+**Purge.** `ocr --env dev purge --yes --json` EXIT=0 — one `purged`
+outcome with the file path and the same counts as the dry run.
+
+**After.**
+
+- Worker log: one `ocr_purge_intent` and one `ocr_purge_completed` line,
+  both INFO, both parsing as JSON with the document id, file path, counts
+  and 23 keys. The intent line's key set equals the dry run's.
+- Bucket: the same HEAD probe found 0 of the 23 keys present, 23 missing,
+  no other error.
+- Database, through the CLI only: `list all` total 4141 to 4120 (the 21 job
+  lines), none listed for the document; `list marked` total 0; a second
+  `purge --yes` found 0 marked documents, so the marked text row is gone.
+  `ocr diagnose` reported the same single finding as before the purge and
+  nothing new, so no image row, source row or stored job line was left
+  behind without a text row.
+
+**What this does and does not show.** The happy path of a real purge works
+end to end on a real worker, Postgres and an S3-compatible store, for a
+chunked document. Not exercised: a failure (no `ocr_purge_delete_failed`
+record has been produced outside the tests), a retry, a skip, a
+shared-file refusal, more than one document in a run, leftover chunk text
+rows, AWS S3 itself (MinIO is not AWS), and production. The image and
+source rows were not read directly; their removal is inferred from the
+counts and from diagnose staying clean.
