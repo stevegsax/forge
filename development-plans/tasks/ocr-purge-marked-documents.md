@@ -695,3 +695,47 @@ shared-file refusal, more than one document in a run, leftover chunk text
 rows, AWS S3 itself (MinIO is not AWS), and production. The image and
 source rows were not read directly; their removal is inferred from the
 counts and from diagnose staying clean.
+
+### 2026-12-14 — Dry run against production
+
+By owner direction ("run the purge dry-run against production"). Prod
+worker `prod-ocr-worker@e7b1884`. Nothing was deleted.
+
+- `deploy/prod-ocr purge --dry-run --json` EXIT=0 in 41 seconds: 996
+  outcomes, all `planned`, 996 distinct documents, every one with a file
+  path. No skip, no failure, no shared-file refusal.
+- Summed counts: 996 job lines, 996 source rows, 996 request copies, 996
+  source files, 0 image rows, 0 image files, 0 chunk text rows. Each
+  document is therefore one job line, one upload and one request copy;
+  none is chunked and none has an image row.
+- Account size: the JSON was 424,836 bytes for 996 documents, about 427
+  bytes each. This is the first measurement behind the 2 MB note: at that
+  size the cap is near 4,900 documents. The JSON is the CLI's indented
+  rendering, not the workflow payload itself, so the figure is approximate.
+- Worker log: 996 new lines, all `ocr_purge_planned`, all parsing, all
+  `dry_run: true`, 1,992 keys in total; no WARNING or ERROR line, and no
+  intent, completion or delete-failed record.
+- `list marked` total 996 before and after.
+
+Not shown by a dry run: any stored-file delete on AWS S3 (the dry run
+makes no S3 call, so it does not show the 1,992 files exist), any row
+delete on production, and the real run's duration.
+
+### 2026-12-14 — The marked documents' stored files exist on S3
+
+By owner request. A read-only probe (one HEAD per key, the production
+profile's credentials, default AWS endpoint, bucket
+`201bdb3c-39fa-4d8d-b14c-1c0abe8c8a3a`) over the 1,992 keys named by the
+production dry run's 996 `ocr_purge_planned` log records:
+
+- 996 of 996 request copies present; 996 of 996 original uploads present;
+  none missing, no other error, none zero bytes; about 862 MB in total.
+- Control: a made-up key was reported `missing`, so the probe can tell
+  absent from present.
+- Bucket versioning: never enabled (`GetBucketVersioning`). A purged file
+  is therefore gone at once, with no earlier version to recover. This
+  settles the "bucket versioning unverified" item above.
+
+Limits: the probe checks the keys the database implies, so it cannot see a
+stored file that no row names; it checks existence and size, not content;
+and it is a snapshot.
