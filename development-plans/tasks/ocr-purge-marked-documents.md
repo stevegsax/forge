@@ -739,3 +739,64 @@ production dry run's 996 `ocr_purge_planned` log records:
 Limits: the probe checks the keys the database implies, so it cannot see a
 stored file that no row names; it checks existence and size, not content;
 and it is a snapshot.
+
+### 2026-12-14 — Production purge of the 996 marked documents
+
+By owner direction ("run the real purge against production"), after the
+owner had been told the bucket keeps no earlier versions. Prod worker
+`prod-ocr-worker@e7b1884`.
+
+**Before.** 0 running workflows; `list marked` total 996 of 3,071 job
+lines; a second dry run planned the same 996 documents as the one whose
+1,992 keys were checked on S3; `ocr diagnose` reported 0 findings.
+
+**Purge.** `deploy/prod-ocr purge --yes --json` EXIT=0 in 81 seconds: 996
+outcomes, all `purged`, 996 distinct documents; summed counts 996 job
+lines, 996 source rows, 996 request copies, 996 source files, 0 image or
+chunk rows. No skip, no failure, no refusal.
+
+**After.**
+
+- Worker log: 1,992 new lines — 996 `ocr_purge_intent` and 996
+  `ocr_purge_completed`, each set covering 996 distinct documents with a
+  file path on every record and 1,992 keys; no WARNING or ERROR line. The
+  intent records' key set equals the set checked on S3 beforehand. The log
+  had not rotated (one `ocr-worker.log`, no backup file).
+- Bucket: the same read-only probe found 0 of the 1,992 keys present.
+- Database, through the CLI: `list marked` total 0; `list all` total 3,071
+  to 2,075; `ocr diagnose` 0 findings; a second `purge --yes` found 0
+  marked documents; 0 running workflows.
+
+**Not checked.** The source rows and text rows were not read directly;
+their removal is inferred from the counts, the second purge finding
+nothing, and diagnose staying clean. A stored file that no row named
+cannot be seen by any of these checks. The Temporal run history was not
+inspected.
+
+**Durable record.** The only lasting map from a purged document id to its
+file path and keys is the worker log's 1,992 lines, which the rotation
+will eventually push out.
+
+### 2026-12-14 — Owner ruling: log rotation stays at 5 backups
+
+Owner, verbatim: "keep 5 backups". The question left open on 2026-12-13
+(5 backups in the code, 6 in the owner's approval) is closed with no code
+change. Recorded in the ruling brief,
+[ocr-purge-marked-scope-brief-2026-12-13.md](../../docs/reviews/ocr-purge-marked-scope-brief-2026-12-13.md).
+
+### 2026-12-14 — Correction: the purge records are in two log files
+
+The handoff sweep found, and the planning session confirmed by counting,
+that the notes above name the wrong file when they speak of rotation.
+
+- `~/.local/state/forge/logs/ocr-worker.log` is the launchd log of the
+  production ocr worker. It holds 996 intent and 996 completion records
+  (production only). Nothing in the repo rotates it.
+- `~/.local/state/ocr/ocr.log` is the Python file handler's log, shared by
+  both lanes. It holds 997 of each (production plus the one dev document)
+  and is the file the 10 MB, 5-backup rotation applies to; one backup
+  (`ocr.log.1`) exists.
+
+So "the worker log … which the rotation will eventually push out" is true
+of `ocr.log` and not of the launchd log, whose retention is unbounded and
+unmanaged instead. Both remain host-local files with no offsite copy.

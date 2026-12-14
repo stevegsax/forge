@@ -192,3 +192,15 @@ Not settled: the rotation the worker log has is 10 MB with 5 backups
 (`sax_platform.logging`, `DEFAULT_BACKUP_COUNT`). The owner's sentence says
 6. Whether that approves the existing setting or directs a change to 6 was
 asked the same sitting; the setting is unchanged until answered.
+
+## Ruling on the log rotation question (2026-12-14)
+
+Question put to the owner: the worker log rotates at 10 MB with 5 backups;
+the owner's 2026-12-13 approval said 6 — keep 5, or change to 6?
+
+Owner, verbatim: "keep 5 backups"
+
+Effect: no code change. The setting stays at 10 MB with 5 backups
+(`DEFAULT_BACKUP_COUNT` in `libs/sax-platform/src/sax_platform/logging.py`
+and in `src/forge/logging_config.py`). The purge records in the worker log
+therefore remain bounded by that rotation.
