@@ -44,12 +44,14 @@ from temporalio.client import (
 
 from ocr.activities import OcrStoreActivities
 from ocr.settings import OcrSettings
+from ocr.workflow_diagnose import OcrDiagnoseWorkflow
 from ocr.workflow_export import OcrExportWorkflow
 from ocr.workflow_list_jobs import OcrListJobsWorkflow
 from ocr.workflow_mark_removal import (
     OcrClearRemovalMarkWorkflow,
     OcrMarkForRemovalWorkflow,
 )
+from ocr.workflow_purge import OcrPurgeMarkedWorkflow
 from ocr.workflow_store import OcrStoreWorkflow
 from ocr.workflow_submit import OcrSubmitWorkflow
 from ocr.workflow_tracker import OcrBatchTrackerWorkflow
@@ -186,6 +188,8 @@ def workflows() -> list[type]:
         OcrListJobsWorkflow,
         OcrMarkForRemovalWorkflow,
         OcrClearRemovalMarkWorkflow,
+        OcrPurgeMarkedWorkflow,
+        OcrDiagnoseWorkflow,
     ]
 
 
@@ -212,6 +216,10 @@ def activity_methods(store: OcrStoreActivities) -> list[Callable[..., Any]]:
         store.list_live_ocr_jobs,
         store.sweep_mistral_batches,
         store.record_tracker_heartbeat,
+        store.list_marked_ocr_documents,
+        store.plan_ocr_document_purge,
+        store.purge_ocr_document,
+        store.diagnose_ocr_store,
     ]
 
 

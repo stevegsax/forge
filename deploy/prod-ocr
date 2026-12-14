@@ -11,6 +11,9 @@
 #   deploy/prod-ocr tracker-status
 #   deploy/prod-ocr list
 #   deploy/prod-ocr submit <file>
+#   deploy/prod-ocr purge --dry-run   # what a purge of the marked documents would delete
+#   deploy/prod-ocr purge --yes       # delete them: every row and S3 file, IRREVERSIBLE
+#   deploy/prod-ocr diagnose --output ./ocr-diagnose.json   # read-only report of orphaned rows
 #   PROD_ROOT=/elsewhere/forge-prod deploy/prod-ocr tracker-status
 #
 # It runs the code in $PROD_ROOT, not the working tree — `uv run --project

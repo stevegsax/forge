@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import (
+    datetime,  # noqa: TC003 -- pydantic resolves OcrDiagnoseReport.taken_at at runtime
+)
 from enum import StrEnum
+from typing import Annotated, Final, Literal, assert_never
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class OcrProcessingStatus(StrEnum):
@@ -475,3 +480,456 @@ class OcrListJobsResult(BaseModel):
 
 
 # (OcrSyncInput removed — synchronous OCR path deleted in the OCR-out cut.)
+
+
+# ---------------------------------------------------------------------------
+# Purge of marked documents (``ocr purge``; owner ruling 2026-12-13)
+# ---------------------------------------------------------------------------
+
+
+class OcrPurgeSkipReason(StrEnum):
+    """Why a document that was due for purge was left untouched. Closed set."""
+
+    NOT_FOUND = "not_found"
+    """The document's ``ocr_results`` row no longer exists when its turn came."""
+
+    NOT_MARKED = "not_marked"
+    """The document's ``ocr_results`` row exists but is no longer marked (an
+    ``ocr unmark`` landed between the listing and the document's turn)."""
+
+
+class OcrPurgeFailureReason(StrEnum):
+    """Why a document's purge failed. Closed set; a failed document keeps every row."""
+
+    SHARED_STORED_FILE = "shared_stored_file"
+    """A stored file the document holds is also named by a row that does not
+    belong to it; deleting the file would break that row, so nothing was deleted."""
+
+    ACTIVITY_FAILED = "activity_failed"
+    """The purge (or plan) activity raised on every attempt — e.g. an S3 or
+    database error. Stored files are deleted before any row, so the document's
+    rows are all still in place and it is still marked; a later purge retries it."""
+
+
+class OcrPurgeDeleteStage(StrEnum):
+    """Where a real purge's deletion of one document failed. Closed set."""
+
+    STORED_FILES = "stored_files"
+    """A stored-file delete raised: some files may be gone, no row was deleted."""
+
+    ROWS = "rows"
+    """Every stored file was deleted, then the row deletes or the commit failed:
+    the transaction rolled back, so no row was deleted."""
+
+
+def render_purge_delete_stage(stage: OcrPurgeDeleteStage) -> str:
+    """The one prose rendering of an :class:`OcrPurgeDeleteStage`."""
+    match stage:
+        case OcrPurgeDeleteStage.STORED_FILES:
+            return (
+                "a stored-file delete failed; no row was deleted and the document is still marked"
+            )
+        case OcrPurgeDeleteStage.ROWS:
+            return (
+                "every stored file was deleted but the row deletes or the commit failed; "
+                "no row was deleted and the document is still marked"
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def render_purge_skip_reason(reason: OcrPurgeSkipReason) -> str:
+    """The one prose rendering of an :class:`OcrPurgeSkipReason`."""
+    match reason:
+        case OcrPurgeSkipReason.NOT_FOUND:
+            return "no OCR result row for this document (nothing to purge)"
+        case OcrPurgeSkipReason.NOT_MARKED:
+            return "no longer marked for removal (unmarked before its turn); kept"
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def render_purge_failure_reason(reason: OcrPurgeFailureReason) -> str:
+    """The one prose rendering of an :class:`OcrPurgeFailureReason`."""
+    match reason:
+        case OcrPurgeFailureReason.SHARED_STORED_FILE:
+            return (
+                "a stored file is also named by another document's row; nothing deleted "
+                "(the shared keys are in the worker log's ocr_purge_failed record)"
+            )
+        case OcrPurgeFailureReason.ACTIVITY_FAILED:
+            return "the purge activity failed on every attempt; the document is still marked"
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+class OcrPurgeCounts(BaseModel):
+    """What one document holds, by kind — what a purge deletes, or a dry run would.
+
+    Row counts are rows in each table; file counts are distinct stored-file
+    keys. The document's own ``ocr_results`` row (always exactly one) is implied
+    by the outcome and not counted; ``chunk_result_rows`` counts the leftover
+    ``ocr_results`` rows under its chunk ids (``<id>__chunk_N``) — rows that
+    survive only when reassembly stopped short of deleting them. A chunk row
+    carries no mark of its own; it goes because its parent is marked. A dry
+    run's stored-file counts are the files
+    the database implies exist, not files confirmed present in S3.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    job_status_rows: int
+    image_rows: int
+    source_rows: int
+    request_copy_files: int
+    image_files: int
+    source_files: int
+    chunk_result_rows: int
+
+
+class OcrPurgePlanned(BaseModel):
+    """Dry run: the document is marked and would be purged with these counts.
+
+    ``file_path`` is the document's ``ocr_results.file_path`` (the uploaded file
+    it was OCR'd from). Stored-file keys are deliberately absent: they go to the
+    worker log only (see :class:`OcrPurgeRecord`).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["planned"] = "planned"
+    document_id: str
+    file_path: str
+    counts: OcrPurgeCounts
+
+
+class OcrPurgePurged(BaseModel):
+    """The document's stored files and rows were deleted; *counts* is what went.
+
+    ``file_path`` as on :class:`OcrPurgePlanned`; no stored-file key rides here.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["purged"] = "purged"
+    document_id: str
+    file_path: str
+    counts: OcrPurgeCounts
+
+
+class OcrPurgeSkipped(BaseModel):
+    """The document was due but left untouched, for *reason*."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["skipped"] = "skipped"
+    document_id: str
+    reason: OcrPurgeSkipReason
+
+
+class OcrPurgeFailed(BaseModel):
+    """The document's purge failed, for *reason*; none of its rows were deleted.
+
+    The context fields belong to ``ACTIVITY_FAILED`` only, and the validator
+    holds them to it: ``error_type`` is non-empty exactly when the reason is
+    ``ACTIVITY_FAILED`` (``error_message`` rides with it and may be empty). A
+    ``SHARED_STORED_FILE`` failure carries no context field: no stored-file key
+    ever appears in an outcome (AC17) — the shared keys go to the worker log's
+    ``ocr_purge_failed`` record by way of :class:`OcrPurgeSharedFiles`.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["failed"] = "failed"
+    document_id: str
+    reason: OcrPurgeFailureReason
+    error_type: str = ""
+    error_message: str = ""
+
+    @model_validator(mode="after")
+    def _context_matches_reason(self) -> OcrPurgeFailed:
+        match self.reason:
+            case OcrPurgeFailureReason.SHARED_STORED_FILE:
+                valid = not self.error_type and not self.error_message
+            case OcrPurgeFailureReason.ACTIVITY_FAILED:
+                valid = bool(self.error_type)
+            case _ as unreachable:
+                assert_never(unreachable)
+        if not valid:
+            msg = f"OcrPurgeFailed context fields do not match reason {self.reason.value!r}"
+            raise ValueError(msg)
+        return self
+
+
+#: One document's purge outcome: a closed tagged union on ``kind``.
+OcrPurgeOutcome = Annotated[
+    OcrPurgePlanned | OcrPurgePurged | OcrPurgeSkipped | OcrPurgeFailed,
+    Field(discriminator="kind"),
+]
+
+
+class OcrPurgeInput(BaseModel):
+    """Input to the OcrPurgeMarkedWorkflow."""
+
+    dry_run: bool = Field(
+        default=False,
+        description="Report what would be deleted, from the same reads, and delete nothing.",
+    )
+
+
+class OcrPurgeDocumentResult(BaseModel):
+    """Result of the per-document purge and plan activities: one outcome.
+
+    A wrapper so the activity's return type is a plain model the workflow can
+    name as ``result_type``; the outcome inside is the tagged union.
+    """
+
+    outcome: OcrPurgeOutcome
+
+
+class OcrPurgeResult(BaseModel):
+    """Result from the OcrPurgeMarkedWorkflow: the full account, one outcome per
+    document that was marked when the listing ran, in listing order.
+
+    Totals are not stored; a reader derives them from ``outcomes``.
+    """
+
+    dry_run: bool
+    outcomes: list[OcrPurgeOutcome] = Field(default_factory=list)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OcrResultMarkRow:
+    """The two ``ocr_results`` columns the purge reads under its row lock."""
+
+    marked: bool
+    file_path: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OcrPurgeRecord:
+    """What one document's purge deletes (or a dry run would): the log record's values.
+
+    Built by the pure core and handed to the activity shell, which writes it to
+    the worker log — the durable record of what was destroyed (owner directive
+    2026-12-13). It never crosses into an activity result or the workflow: the
+    stored-file keys are logged only. Keys are sorted and distinct per kind.
+    """
+
+    document_id: str
+    file_path: str
+    counts: OcrPurgeCounts
+    request_copy_keys: tuple[str, ...]
+    image_keys: tuple[str, ...]
+    source_keys: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OcrPurgeSharedFiles:
+    """A purge refused because a stored file is shared: the worker log's values.
+
+    Produced by the purge core and handed to the activity shell through the
+    ``on_shared`` observer, never through an outcome: the outcome is a bare
+    ``OcrPurgeFailed(reason=SHARED_STORED_FILE)`` and these keys are logged only
+    (AC17). ``shared_keys`` is sorted, distinct and non-empty.
+    """
+
+    document_id: str
+    file_path: str
+    shared_keys: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OcrStoredRow:
+    """One row that names a stored file: its id, the document it belongs to, its key."""
+
+    row_id: str
+    document_id: str | None
+    s3_key: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OcrPurgeCandidateRows:
+    """Rows that *may* belong to a document, as the store finds them by id prefix.
+
+    The store selects rows whose ``document_id`` is the document's id or starts
+    with ``<id>__chunk_``; the activity core keeps only those the chunk rule
+    (``ocr.activities.belongs_to_document``) assigns to the document.
+    ``job_lines`` are ``(request_id, document_id)`` pairs;
+    ``result_document_ids`` are the ``ocr_results`` ids found the same way
+    (the document's own id included when present).
+    """
+
+    job_lines: tuple[tuple[str, str], ...]
+    result_document_ids: tuple[str, ...]
+    image_rows: tuple[OcrStoredRow, ...]
+    source_rows: tuple[OcrStoredRow, ...]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OcrDocumentHoldings:
+    """Everything ocr holds for one document: rows by id, and every stored-file key.
+
+    ``request_copy_keys`` are derived from the job lines' request ids — no row
+    names them. ``chunk_result_ids`` are the leftover ``ocr_results`` rows under
+    the document's chunk ids; the document's own row is never among them.
+    """
+
+    document_id: str
+    file_path: str
+    job_request_ids: tuple[str, ...]
+    image_rows: tuple[OcrStoredRow, ...]
+    source_rows: tuple[OcrStoredRow, ...]
+    request_copy_keys: tuple[str, ...]
+    chunk_result_ids: tuple[str, ...]
+
+
+# ---------------------------------------------------------------------------
+# Diagnose: rows that do not belong to a findable document (``ocr diagnose``)
+# ---------------------------------------------------------------------------
+
+#: The most rows a diagnose report lists per check; the true total is always
+#: reported. Keeps the report far below Temporal's 2 MB result limit.
+DIAGNOSE_ROWS_PER_CHECK: Final = 100
+
+
+class OcrTable(StrEnum):
+    """The ocr tables a diagnose row comes from; values are the table names."""
+
+    OCR_RESULTS = "ocr_results"
+    OCR_JOB_STATUS = "ocr_job_status"
+    OCR_IMAGES = "ocr_images"
+    OCR_FILE_CONTENT_BLOBS = "ocr_file_content_blobs"
+
+
+class OcrDiagnoseCheck(StrEnum):
+    """The diagnose checks, in report order. Closed set."""
+
+    SOURCE_ROW_WITHOUT_DOCUMENT = "source_row_without_document"
+    """1. An ``ocr_file_content_blobs`` row with no document id (NULL or empty)."""
+
+    IMAGE_ROW_WITHOUT_DOCUMENT = "image_row_without_document"
+    """2. An ``ocr_images`` row with an empty document id."""
+
+    STORED_ROW_WITHOUT_TEXT = "stored_row_without_text"
+    """3. An image or source row with a document id whose document — after the
+    chunk rule — has no ``ocr_results`` row."""
+
+    SUCCEEDED_JOB_WITHOUT_TEXT = "succeeded_job_without_text"
+    """4. A succeeded job line (``ocr_job_status.status`` = ``stored``) whose
+    document — after the chunk rule — has no ``ocr_results`` row."""
+
+    CHUNK_TEXT_WITH_PARENT = "chunk_text_with_parent"
+    """5. A chunk ``ocr_results`` row (``<id>__chunk_N``) whose parent row exists."""
+
+    SHARED_STORED_FILE_KEY = "shared_stored_file_key"
+    """6. A stored-file key named by rows of more than one document, or by a row
+    with a document id and a row without one."""
+
+
+def render_diagnose_check(check: OcrDiagnoseCheck) -> str:
+    """The one prose rendering of an :class:`OcrDiagnoseCheck`."""
+    match check:
+        case OcrDiagnoseCheck.SOURCE_ROW_WITHOUT_DOCUMENT:
+            return "source rows (ocr_file_content_blobs) with no document id"
+        case OcrDiagnoseCheck.IMAGE_ROW_WITHOUT_DOCUMENT:
+            return "image rows (ocr_images) with an empty document id"
+        case OcrDiagnoseCheck.STORED_ROW_WITHOUT_TEXT:
+            return "image or source rows whose document has no text row"
+        case OcrDiagnoseCheck.SUCCEEDED_JOB_WITHOUT_TEXT:
+            return "succeeded job lines whose document has no text row"
+        case OcrDiagnoseCheck.CHUNK_TEXT_WITH_PARENT:
+            return "chunk text rows left beside their parent's text row"
+        case OcrDiagnoseCheck.SHARED_STORED_FILE_KEY:
+            return (
+                "rows naming a stored file that another document's row, or a row "
+                "with no document id, also names"
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+class OcrDiagnoseNotChecked(StrEnum):
+    """What a diagnose report cannot see, stated in every report. Closed set."""
+
+    UNNAMED_STORED_FILES = "unnamed_stored_files"
+    """Stored files no row names (e.g. a request copy whose job line was never
+    written); finding them needs a bucket listing the blob client lacks."""
+
+    MISSING_STORED_FILES = "missing_stored_files"
+    """Rows whose stored file is missing from S3; the command never reads S3."""
+
+
+def render_diagnose_not_checked(item: OcrDiagnoseNotChecked) -> str:
+    """The one prose rendering of an :class:`OcrDiagnoseNotChecked`."""
+    match item:
+        case OcrDiagnoseNotChecked.UNNAMED_STORED_FILES:
+            return "stored files that no row names (needs a bucket listing)"
+        case OcrDiagnoseNotChecked.MISSING_STORED_FILES:
+            return "rows whose stored file is missing from S3 (S3 is not read)"
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+class OcrDiagnoseRow(BaseModel):
+    """One finding row, its identifiers as stored (a NULL or empty document id kept).
+
+    ``s3_key`` is None for a table without one (``ocr_results``,
+    ``ocr_job_status``).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    table: OcrTable
+    row_id: str
+    document_id: str | None
+    s3_key: str | None
+
+
+class OcrDiagnoseCheckResult(BaseModel):
+    """One check's findings: the true total, and the first rows up to the cap,
+    ordered by table then primary key."""
+
+    model_config = ConfigDict(frozen=True)
+
+    check: OcrDiagnoseCheck
+    total: int
+    rows: list[OcrDiagnoseRow] = Field(default_factory=list)
+
+
+class OcrDiagnoseInput(BaseModel):
+    """Input to the OcrDiagnoseWorkflow (no options today)."""
+
+
+class OcrDiagnoseReport(BaseModel):
+    """Result from the OcrDiagnoseWorkflow: every check, in enum order.
+
+    ``taken_at`` is when the snapshot was read (a finding is confirmed by
+    running the command again: an in-flight job can look like a leftover).
+    ``rows_per_check`` is the cap the rows were cut to. Per-check totals are
+    measured facts; a grand total is derived by the reader, never stored.
+    """
+
+    taken_at: datetime
+    rows_per_check: int
+    checks: list[OcrDiagnoseCheckResult]
+    not_checked: list[OcrDiagnoseNotChecked]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OcrJobLineRow:
+    """One ``ocr_job_status`` row as the diagnose reads it."""
+
+    request_id: str
+    document_id: str
+    status: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OcrDiagnoseSnapshot:
+    """The rows the diagnose classifies, read in one transaction by the store."""
+
+    result_document_ids: tuple[str, ...]
+    job_lines: tuple[OcrJobLineRow, ...]
+    image_rows: tuple[OcrStoredRow, ...]
+    source_rows: tuple[OcrStoredRow, ...]

@@ -1,6 +1,6 @@
 """CLI for the OCR app: ``ocr worker``, ``ocr submit``, ``ocr list``, ``ocr export``,
-``ocr mark``, ``ocr unmark``, ``ocr tracker-status``, ``ocr migrate``,
-``ocr db-change``.
+``ocr mark``, ``ocr unmark``, ``ocr purge``, ``ocr diagnose``, ``ocr tracker-status``,
+``ocr migrate``, ``ocr db-change``.
 
 Workflows are started on ``ocr-task-queue`` (the OCR worker's queue) so they hit the
 OCR-side activities, which now own the Mistral submit + self-polling; the platform
@@ -19,7 +19,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, NoReturn
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, assert_never
 
 import click
 from sax_platform.contracts.constants import OCR_TASK_QUEUE
@@ -30,13 +30,30 @@ if TYPE_CHECKING:
 
     from temporalio.client import Client
 
-    from ocr.models import OcrJobEntry, OcrListJobsResult
+    from ocr.models import (
+        OcrDiagnoseReport,
+        OcrDiagnoseRow,
+        OcrJobEntry,
+        OcrListJobsResult,
+        OcrPurgeCounts,
+        OcrPurgeOutcome,
+        OcrPurgeResult,
+    )
 
 EXIT_INFRASTRUCTURE_ERROR = 2
 #: ``tracker-status`` exit code reserved for "the probe could not answer" (config
 #: unset/invalid or the store unreachable). Kept distinct from the 0/1/2 liveness
 #: verdicts so a harness can never confuse a broken probe with a stale tracker.
 EXIT_PROBE_ERROR = 3
+#: ``ocr purge`` exit code when the run completed but at least one document
+#: failed (its rows kept, still marked). Distinct from ``EXIT_INFRASTRUCTURE_ERROR``
+#: (the workflow could not start, or a purge is already running) and from
+#: Click's usage-error exit (also 2).
+EXIT_PURGE_INCOMPLETE = 1
+#: ``ocr diagnose`` exit code when the report has at least one finding. Distinct
+#: from ``EXIT_INFRASTRUCTURE_ERROR`` (the workflow could not run, or the
+#: ``--output`` file could not be written).
+EXIT_DIAGNOSE_FINDINGS = 1
 #: EX_CONFIG (sysexits.h, 78): the environment guard refused to run because
 #: FORGE_ENV was unset or invalid. Deliberately outside every command exit-code
 #: contract (including tracker-status's 0/1/2/3) so a guard failure — exit 78 with
@@ -400,6 +417,152 @@ def render_job_table(result: OcrListJobsResult) -> list[str]:
         )
         for row in rows
     ]
+
+
+#: ``ocr purge`` refusal when neither ``--yes`` nor ``--dry-run`` is given.
+_PURGE_NEEDS_CONFIRMATION = (
+    "ocr purge deletes every row and stored file ocr holds for each document "
+    "marked for removal, irreversibly. Run `ocr purge --dry-run` to see what "
+    "would be deleted, then `ocr purge --yes` to delete it. Nothing was started."
+)
+#: ``ocr purge`` refusal when both ``--yes`` and ``--dry-run`` are given.
+_PURGE_CONFLICTING_FLAGS = (
+    "--yes and --dry-run cannot be combined: --dry-run deletes nothing, --yes "
+    "performs the purge. Give one. Nothing was started."
+)
+
+
+def purge_flags_error(*, dry_run: bool, confirmed: bool) -> str | None:
+    """The usage error for ``ocr purge``'s flag pair, or None when it may run (pure).
+
+    A real purge needs ``--yes``; a dry run needs ``--dry-run``; the two together,
+    or neither, is a usage error and no workflow is started.
+    """
+    if dry_run and confirmed:
+        return _PURGE_CONFLICTING_FLAGS
+    if not dry_run and not confirmed:
+        return _PURGE_NEEDS_CONFIRMATION
+    return None
+
+
+def _purge_counts_text(counts: OcrPurgeCounts) -> str:
+    return " ".join(f"{name}={value}" for name, value in counts.model_dump().items())
+
+
+def _purge_outcome_line(outcome: OcrPurgeOutcome) -> str:
+    """One account line: ``<kind>  <document_id>  <detail>``."""
+    from ocr.models import (
+        OcrPurgeFailed,
+        OcrPurgePlanned,
+        OcrPurgePurged,
+        OcrPurgeSkipped,
+        render_purge_failure_reason,
+        render_purge_skip_reason,
+    )
+
+    match outcome:
+        case (
+            OcrPurgePlanned(counts=counts, file_path=file_path)
+            | OcrPurgePurged(counts=counts, file_path=file_path)
+        ):
+            detail = f"{file_path or _MISSING_CELL}  {_purge_counts_text(counts)}"
+        case OcrPurgeSkipped(reason=skip_reason):
+            detail = render_purge_skip_reason(skip_reason)
+        case OcrPurgeFailed(reason=failure_reason):
+            detail = render_purge_failure_reason(failure_reason)
+            if outcome.error_type:
+                detail += f"; {outcome.error_type}: {outcome.error_message}"
+        case _ as unreachable:
+            assert_never(unreachable)
+    return _strip_non_printing(f"{outcome.kind:<8}{_COLUMN_GAP}{outcome.document_id}  {detail}")
+
+
+def render_purge_account(result: OcrPurgeResult) -> list[str]:
+    """The ``ocr purge`` human summary (pure): a header, one line per document, totals.
+
+    Every total is derived here from the outcomes; none is stored in the result.
+    The totals line sums the counts of the planned (dry run) or purged documents.
+    """
+    from ocr.models import OcrPurgeCounts, OcrPurgePlanned, OcrPurgePurged
+
+    by_kind = {kind: 0 for kind in ("planned", "purged", "skipped", "failed")}
+    for outcome in result.outcomes:
+        by_kind[outcome.kind] += 1
+    mode = "dry run, nothing deleted" if result.dry_run else "purge"
+    header = f"ocr purge ({mode}): {len(result.outcomes)} document(s) marked — " + ", ".join(
+        f"{kind} {count}" for kind, count in by_kind.items()
+    )
+    counted = [
+        outcome.counts
+        for outcome in result.outcomes
+        if isinstance(outcome, OcrPurgePlanned | OcrPurgePurged)
+    ]
+    totals = OcrPurgeCounts.model_validate(
+        {
+            name: sum(getattr(counts, name) for counts in counted)
+            for name in OcrPurgeCounts.model_fields
+        }
+    )
+    return [
+        header,
+        *(_purge_outcome_line(outcome) for outcome in result.outcomes),
+        f"totals: {_purge_counts_text(totals)}",
+    ]
+
+
+def purge_exit_code(result: OcrPurgeResult) -> int:
+    """0 unless any document failed; then ``EXIT_PURGE_INCOMPLETE`` (pure).
+
+    A skipped document (no longer marked, or already gone) is not a failure.
+    """
+    return EXIT_PURGE_INCOMPLETE if any(o.kind == "failed" for o in result.outcomes) else 0
+
+
+def _diagnose_row_line(row: OcrDiagnoseRow) -> str:
+    document_id = "NULL" if row.document_id is None else repr(row.document_id)
+    key = "-" if row.s3_key is None else row.s3_key
+    return _strip_non_printing(
+        f"    {row.table.value}  {row.row_id}  document_id={document_id}  key={key}"
+    )
+
+
+def render_diagnose_report(report: OcrDiagnoseReport) -> list[str]:
+    """The ``ocr diagnose`` human summary (pure).
+
+    A header with the snapshot time and the derived finding total, then each
+    check that found rows (its total, its prose, and its listed rows — noting
+    when the list was cut to the cap), then what was not checked. The grand
+    total is derived here; the report stores per-check totals only.
+    """
+    from ocr.models import render_diagnose_check, render_diagnose_not_checked
+
+    found = [result for result in report.checks if result.total]
+    total = sum(result.total for result in found)
+    lines = [
+        f"ocr diagnose: snapshot {_iso_z(report.taken_at)} — {total} finding(s) "
+        f"in {len(found)} of {len(report.checks)} check(s)"
+    ]
+    for result in found:
+        shown = (
+            f" (showing the first {len(result.rows)})" if len(result.rows) < result.total else ""
+        )
+        lines.append(
+            f"{result.check.value}: {result.total}{shown} — {render_diagnose_check(result.check)}"
+        )
+        lines.extend(_diagnose_row_line(row) for row in result.rows)
+    lines.append("not checked:")
+    lines.extend(f"    {render_diagnose_not_checked(item)}" for item in report.not_checked)
+    if total:
+        lines.append(
+            "A finding is a snapshot: an in-flight job can look like a leftover. "
+            "Run ocr diagnose again to confirm."
+        )
+    return lines
+
+
+def diagnose_exit_code(report: OcrDiagnoseReport) -> int:
+    """0 with no finding; ``EXIT_DIAGNOSE_FINDINGS`` when any check found a row (pure)."""
+    return EXIT_DIAGNOSE_FINDINGS if any(result.total for result in report.checks) else 0
 
 
 def format_migration_target(url: str) -> str:
@@ -827,13 +990,16 @@ def export_cmd(document_id: str, output_dir: str, temporal_address: str | None) 
     "override that is not that environment's server is refused.",
 )
 def mark_cmd(document_id: str, temporal_address: str | None) -> None:
-    """Flag a document as marked for removal. Nothing is deleted.
+    """Flag a document as marked for removal. Marking itself deletes nothing.
 
-    The mark is a flag only: no workflow acts on it, and the document's text,
-    images and stored upload all stay. A marked document is left out of plain
-    "ocr list" and appears under "ocr list marked" (and "ocr list all"), and
-    re-submitting the same file runs OCR again instead of matching the old
-    result. "ocr unmark" clears the flag.
+    A marked document is left out of plain "ocr list" and appears under "ocr
+    list marked" (and "ocr list all"), and re-submitting the same file runs OCR
+    again instead of matching the old result. "ocr unmark" clears the flag.
+
+    "ocr purge --yes", run on demand by an administrator (never on a
+    schedule), deletes every marked document irreversibly: its text, images,
+    job lines, stored upload and request copies. Until a purge runs, "ocr
+    unmark" undoes the mark.
     """
     from ocr.models import OcrMarkInput
 
@@ -882,6 +1048,181 @@ def unmark_cmd(document_id: str, temporal_address: str | None) -> None:
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(EXIT_INFRASTRUCTURE_ERROR)
+
+
+@main.command("purge")
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Report what would be deleted, from the same reads, and delete nothing.",
+)
+@click.option(
+    "--yes",
+    "confirmed",
+    is_flag=True,
+    default=False,
+    help="Confirm the real, irreversible purge. Required unless --dry-run is given.",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Print the full account as indented JSON instead of the summary.",
+)
+@click.option(
+    "--temporal-address",
+    envvar="FORGE_TEMPORAL_ADDRESS",
+    default=None,
+    help="Temporal server address. Derived from FORGE_ENV when unset; an "
+    "override that is not that environment's server is refused.",
+)
+def purge_cmd(dry_run: bool, confirmed: bool, as_json: bool, temporal_address: str | None) -> None:
+    """Delete everything ocr holds for every document marked for removal.
+
+    IRREVERSIBLE. For each document marked at the moment it runs, deletes its
+    text row (and any leftover chunk text rows), its job lines, its image and
+    source rows, and its stored files —
+    the original upload, the extracted images and the request copies. Runs only
+    when you run it; nothing purges on a schedule. Documents not marked are
+    never touched, and a document unmarked before its turn is skipped.
+
+    Give exactly one of --dry-run (report the per-document counts that would be
+    deleted; delete nothing) or --yes (perform the purge). Neither, or both, is
+    a usage error and starts nothing. Only one real purge runs at a time.
+
+    Prints a summary (one line per document, with its file path and counts,
+    then totals); --json prints the full account. The worker log records each
+    purged (or, for --dry-run, planned) document's file path, counts and
+    stored-file keys; a failed deletion is logged at ERROR level with the file
+    that failed and how far the deletion got. Exit codes: 0 when no document
+    failed (purged, planned and
+    skipped documents all count); 1 when the run completed but at least one
+    document failed (it keeps its rows and stays marked; the next purge retries
+    it); 2 when the workflow could not start, a purge is already running, or
+    the flags are a usage error (neither or both of --dry-run and --yes).
+    """
+    from temporalio.exceptions import WorkflowAlreadyStartedError
+
+    from ocr.models import OcrPurgeInput, OcrPurgeResult
+    from ocr.workflow_purge import PURGE_WORKFLOW_ID
+
+    flags_error = purge_flags_error(dry_run=dry_run, confirmed=confirmed)
+    if flags_error is not None:
+        raise click.UsageError(flags_error)
+
+    workflow_id = _auto_id("ocr-purge-dry-run") if dry_run else PURGE_WORKFLOW_ID
+    try:
+        raw = asyncio.run(
+            _start_and_wait(
+                "OcrPurgeMarkedWorkflow",
+                OcrPurgeInput(dry_run=dry_run),
+                workflow_id=workflow_id,
+                address=temporal_address,
+                timeout_hours=6.0,
+            )
+        )
+    except WorkflowAlreadyStartedError:
+        click.echo(
+            f"Error: a purge is already running (workflow id {PURGE_WORKFLOW_ID}); "
+            "wait for it to finish. Nothing was started.",
+            err=True,
+        )
+        sys.exit(EXIT_INFRASTRUCTURE_ERROR)
+    except Exception as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(EXIT_INFRASTRUCTURE_ERROR)
+
+    result = OcrPurgeResult.model_validate(raw)
+    if as_json:
+        _echo(raw)
+    else:
+        for line in render_purge_account(result):
+            click.echo(line)
+    sys.exit(purge_exit_code(result))
+
+
+@main.command("diagnose")
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Print the full report as indented JSON instead of the summary.",
+)
+@click.option(
+    "--output",
+    "output_path",
+    default=None,
+    metavar="PATH",
+    help="Also write the full JSON report to PATH (made absolute against the current directory).",
+)
+@click.option(
+    "--temporal-address",
+    envvar="FORGE_TEMPORAL_ADDRESS",
+    default=None,
+    help="Temporal server address. Derived from FORGE_ENV when unset; an "
+    "override that is not that environment's server is refused.",
+)
+def diagnose_cmd(as_json: bool, output_path: str | None, temporal_address: str | None) -> None:
+    """Report ocr rows that do not belong to a findable document. Read-only.
+
+    Checks six conditions: source rows with no document id; image rows with an
+    empty document id; image or source rows, and succeeded job lines, whose
+    document has no text row; chunk text rows left beside their parent's; and
+    stored-file keys named by rows of more than one document (or of a document
+    and of no document). Per check it reports the total and the first rows.
+    It changes nothing — no row, no stored file — and cannot see stored files
+    no row names, or rows whose stored file is missing from S3.
+
+    A finding is a snapshot taken at the time shown: an in-flight job can look
+    like a leftover, so confirm by running it again. Exit codes: 0 with no
+    finding; 1 with any finding; 2 when the workflow could not run or the
+    --output file could not be written.
+    """
+    import errno
+
+    from ocr.models import OcrDiagnoseInput, OcrDiagnoseReport
+
+    target = Path(client_absolute_path(output_path)) if output_path else None
+    try:
+        raw = asyncio.run(
+            _start_and_wait(
+                "OcrDiagnoseWorkflow",
+                OcrDiagnoseInput(),
+                workflow_id=_auto_id("ocr-diagnose"),
+                address=temporal_address,
+                timeout_hours=1.0,
+            )
+        )
+    except Exception as e:
+        click.echo(f"Error: {e}", err=True)
+        sys.exit(EXIT_INFRASTRUCTURE_ERROR)
+
+    report = OcrDiagnoseReport.model_validate(raw)
+    report_json = json.dumps(raw, indent=2, default=str)
+    if as_json:
+        click.echo(report_json)
+    else:
+        for line in render_diagnose_report(report):
+            click.echo(line)
+
+    if target is not None:
+        try:
+            target.write_text(report_json + "\n", encoding="utf-8")
+        except OSError as exc:
+            symbol = errno.errorcode.get(exc.errno or 0, "unknown errno")
+            click.echo(
+                f"Error: could not write the diagnose report to {target}: {symbol} "
+                f"({exc.strerror}). The report was printed above; no file was "
+                "written. Choose a writable --output path and run again.",
+                err=True,
+            )
+            sys.exit(EXIT_INFRASTRUCTURE_ERROR)
+        click.echo(f"report written to {target}", err=True)
+
+    sys.exit(diagnose_exit_code(report))
 
 
 #: Actionable one-liner for the config fail-fast path — matches the tone of the

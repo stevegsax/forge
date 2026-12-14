@@ -54,10 +54,14 @@ SYNC_ACTIVITIES = frozenset(
         "list_ocr_jobs",
         "list_live_ocr_jobs",
         "record_tracker_heartbeat",
+        "list_marked_ocr_documents",
+        "plan_ocr_document_purge",
+        "purge_ocr_document",
+        "diagnose_ocr_store",
     }
 )
 
-EXPECTED_ACTIVITY_COUNT = 16
+EXPECTED_ACTIVITY_COUNT = 20
 
 
 def declared_activities() -> dict[str, activity._Definition]:

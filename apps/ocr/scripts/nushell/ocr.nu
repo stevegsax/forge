@@ -80,12 +80,20 @@ def temporal-fail [
 }
 
 # Execute a Temporal workflow and return the parsed result record.
-def temporal-execute [workflow: string, input: record]: nothing -> record {
+# `--workflow-id` pins the id (the real purge runs under a fixed one so a
+# second concurrent purge is refused); otherwise the CLI generates one.
+def temporal-execute [
+    workflow: string
+    input: record
+    --workflow-id: string
+]: nothing -> record {
     let json_input = ($input | to json --raw)
+    let id_args = ($workflow_id | with-flag "--workflow-id")
     let response = (
         ^temporal workflow execute
             --type $workflow
             --task-queue $TASK_QUEUE
+            ...$id_args
             --input $json_input
             --output json
         | complete
@@ -178,7 +186,9 @@ export def export [
     temporal-execute "OcrExportWorkflow" $input
 }
 
-# Flag a document as marked for removal. Nothing is deleted.
+# Flag a document as marked for removal. Marking itself deletes nothing;
+# `ocr purge --yes`, run on demand, deletes every marked document irreversibly.
+# Until a purge runs, `ocr unmark` undoes the mark.
 @example "mark a document for removal" { ocr mark a1b2c3d4-5678-90ab-cdef-1234567890ab }
 export def mark [
     document_id: string            # Document to mark
@@ -192,6 +202,43 @@ export def unmark [
     document_id: string            # Document to unmark
 ]: nothing -> record {
     temporal-execute "OcrClearRemovalMarkWorkflow" { document_id: $document_id }
+}
+
+# Delete everything ocr holds for every document marked for removal.
+# IRREVERSIBLE: text, job lines, image and source rows, the stored upload,
+# images and request copies. Runs only when you run it. Give exactly one of
+# --dry-run (report what would be deleted; delete nothing) or --yes (purge);
+# neither, or both, is an error and starts nothing.
+# Returns the full account: { dry_run, outcomes: [ {kind, document_id, ...} ] }.
+@example "see what a purge would delete" { ocr purge --dry-run | get outcomes }
+@example "purge every marked document" { ocr purge --yes }
+export def purge [
+    --dry-run                      # Report what would be deleted; delete nothing
+    --yes                          # Confirm the real, irreversible purge
+]: nothing -> record {
+    if $dry_run and $yes {
+        error make { msg: "--yes and --dry-run cannot be combined; give one. Nothing was started." }
+    }
+    if not $dry_run and not $yes {
+        error make {
+            msg: "ocr purge deletes every marked document irreversibly. Nothing was started."
+            help: "Run `ocr purge --dry-run` to see what would be deleted, then `ocr purge --yes` to delete it."
+        }
+    }
+    if $dry_run {
+        temporal-execute "OcrPurgeMarkedWorkflow" { dry_run: true }
+    } else {
+        temporal-execute "OcrPurgeMarkedWorkflow" { dry_run: false } --workflow-id "ocr-purge"
+    }
+}
+
+# Report ocr rows that do not belong to a findable document. Read-only:
+# changes no row and no stored file. Returns the full report record
+# ({ taken_at, rows_per_check, checks: [ {check, total, rows} ], not_checked }).
+# A finding is a snapshot; run it again to confirm.
+@example "list the checks that found rows" { ocr diagnose | get checks | where total > 0 }
+export def diagnose []: nothing -> record {
+    temporal-execute "OcrDiagnoseWorkflow" {}
 }
 
 # ---------------------------------------------------------------------------
@@ -235,12 +282,23 @@ def "main unmark" [document_id: string] {
     unmark $document_id
 }
 
+def "main diagnose" [] {
+    diagnose
+}
+
+def "main purge" [
+    --dry-run                      # Report what would be deleted; delete nothing
+    --yes                          # Confirm the real, irreversible purge
+] {
+    purge --dry-run=$dry_run --yes=$yes
+}
+
 # OCR — submit documents for OCR and manage results.
 #
-# Subcommands: submit, list, export, mark, unmark.
+# Subcommands: submit, list, export, mark, unmark, purge, diagnose.
 # Run `ocr <subcommand> --help` for details on a specific subcommand.
 export def main []: nothing -> nothing {
-    print "usage: ocr <submit|list|export|mark|unmark> [args...]"
+    print "usage: ocr <submit|list|export|mark|unmark|purge|diagnose> [args...]"
     print ""
     print "Run `ocr <subcommand> --help` for details on a specific subcommand."
 }

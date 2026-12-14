@@ -181,3 +181,11 @@ documents stay marked (`ocr unmark` clears one at a time); the request copy
 of every submitted file stays in S3 with no row pointing at it and no expiry
 rule; and `marked_for_removal` now has no deleting consumer, so its only
 effects are the `ocr list marked` filter and the duplicate check at submit.
+
+### 2026-12-13 — Superseded in part by a new owner request
+
+The owner asked for an on-demand purge command and ruled its scope the same
+day, consciously reversing the "Do not delete anything from S3" rule for a
+purged document. That work is a new task,
+[ocr-purge-marked-documents.md](ocr-purge-marked-documents.md); this file's
+status and its withdrawn schedule-driven design are left as written.

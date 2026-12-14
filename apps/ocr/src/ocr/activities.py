@@ -14,6 +14,7 @@ parse, status derivation) are separated from the Temporal activities that do IO.
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import logging
 import mimetypes
@@ -21,7 +22,7 @@ import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, assert_never
+from typing import TYPE_CHECKING, Any, Protocol, assert_never
 
 from sax_platform.contracts.models import BatchJobStatus
 from sax_platform.temporal.polling import BATCH_WAIT_CEILING
@@ -29,10 +30,18 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from ocr.models import (
+    DIAGNOSE_ROWS_PER_CHECK,
     ChunkRef,
     FileContentRef,
     OcrBatchRequestRef,
     OcrBuildRequestInput,
+    OcrDiagnoseCheck,
+    OcrDiagnoseCheckResult,
+    OcrDiagnoseNotChecked,
+    OcrDiagnoseReport,
+    OcrDiagnoseRow,
+    OcrDiagnoseSnapshot,
+    OcrDocumentHoldings,
     OcrDuplicateCheckResult,
     OcrExportInput,
     OcrExportResult,
@@ -45,24 +54,39 @@ from ocr.models import (
     OcrMarkScope,
     OcrParseResult,
     OcrProcessingStatus,
+    OcrPurgeCandidateRows,
+    OcrPurgeCounts,
+    OcrPurgeDeleteStage,
+    OcrPurgeDocumentResult,
+    OcrPurgeFailed,
+    OcrPurgeFailureReason,
+    OcrPurgePlanned,
+    OcrPurgePurged,
+    OcrPurgeRecord,
+    OcrPurgeSharedFiles,
+    OcrPurgeSkipped,
+    OcrPurgeSkipReason,
     OcrReadStoreInput,
     OcrReassembleInput,
     OcrSplitInput,
     OcrStatusUpsertInput,
+    OcrStoredRow,
     OcrStoreResult,
     OcrSubmitBatchInput,
+    OcrTable,
     SourceBlobRef,
     SplitResult,
     TrackerHeartbeatInput,
     TrackerLiveJob,
+    render_purge_delete_stage,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
 
     from sax_platform.contracts.s3_blobs import S3Blobs
     from sax_platform.ocr import ExtractedImage, MistralOcr
-    from sqlalchemy import Engine, RowMapping
+    from sqlalchemy import Connection, Engine, RowMapping
 
 logger = logging.getLogger(__name__)
 
@@ -372,6 +396,16 @@ def execute_split_file_into_chunks(
     return SplitResult(chunks=chunks, total_pages=total_pages, original_content_id=content_id)
 
 
+def request_copy_blob_id(request_id: str) -> str:
+    """The blob id of the request copy stored for *request_id* (pure).
+
+    No row records the request copy's key: it is rebuilt from the job line's
+    request id, so the writer (:func:`execute_build_request_blob`) and the purge
+    must share this one rule.
+    """
+    return f"ocr-request-{request_id}"
+
+
 def execute_build_request_blob(
     *,
     content_id: str,
@@ -398,7 +432,7 @@ def execute_build_request_blob(
     request_id = str(uuid.uuid4())
     requests = [{"custom_id": request_id, "body": body}]
 
-    s3_key = blobs.build_key(f"ocr-request-{request_id}")
+    s3_key = blobs.build_key(request_copy_blob_id(request_id))
     blobs.put(s3_key, json.dumps(requests).encode("utf-8"), "application/json")
 
     _provider, model = model_name.split(":", 1) if ":" in model_name else ("mistral", model_name)
@@ -652,6 +686,562 @@ def build_mark_result(
         found=found,
         source_content_id=source.content_id if source is not None else None,
         source_s3_key=source.s3_key if source is not None else None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Purge of marked documents — pure core, then the shell (engine/blobs injected)
+# ---------------------------------------------------------------------------
+
+
+def belongs_to_document(row_document_id: str | None, document_id: str) -> bool:
+    """Whether a row recorded under *row_document_id* belongs to *document_id* (pure).
+
+    A row belongs when it is recorded under the document's own id or under one
+    of its chunk ids (``<document_id>__chunk_N``) — the chunk→parent rule of
+    :func:`source_lookup_ids`, applied here and nowhere else in the purge. An
+    empty or NULL id belongs to no document.
+    """
+    if not row_document_id:
+        return False
+    return document_id in source_lookup_ids(row_document_id)
+
+
+def document_holdings(
+    document_id: str,
+    candidates: OcrPurgeCandidateRows,
+    request_copy_key: Callable[[str], str],
+    *,
+    file_path: str,
+) -> OcrDocumentHoldings:
+    """Everything ocr holds for *document_id*, from the store's candidate rows (pure).
+
+    Keeps the candidate rows :func:`belongs_to_document` assigns to the document,
+    and derives one request-copy key per kept job line with *request_copy_key*
+    (the shell passes the blob client's key builder over
+    :func:`request_copy_blob_id`).
+    """
+    request_ids = tuple(
+        request_id
+        for request_id, row_document_id in candidates.job_lines
+        if belongs_to_document(row_document_id, document_id)
+    )
+    return OcrDocumentHoldings(
+        document_id=document_id,
+        file_path=file_path,
+        job_request_ids=request_ids,
+        image_rows=tuple(
+            row
+            for row in candidates.image_rows
+            if belongs_to_document(row.document_id, document_id)
+        ),
+        source_rows=tuple(
+            row
+            for row in candidates.source_rows
+            if belongs_to_document(row.document_id, document_id)
+        ),
+        request_copy_keys=tuple(request_copy_key(request_id) for request_id in request_ids),
+        chunk_result_ids=tuple(
+            result_id
+            for result_id in candidates.result_document_ids
+            if result_id != document_id and belongs_to_document(result_id, document_id)
+        ),
+    )
+
+
+def stored_file_keys(holdings: OcrDocumentHoldings) -> tuple[str, ...]:
+    """Every distinct stored-file key the document holds, sorted (pure)."""
+    keys = (
+        *holdings.request_copy_keys,
+        *(row.s3_key for row in holdings.image_rows),
+        *(row.s3_key for row in holdings.source_rows),
+    )
+    return tuple(sorted(set(keys)))
+
+
+def purge_counts(holdings: OcrDocumentHoldings) -> OcrPurgeCounts:
+    """The per-kind counts of what the document holds (pure).
+
+    The one function both the dry run and the real purge report from, so the
+    two agree on the same state by construction.
+    """
+    return OcrPurgeCounts(
+        job_status_rows=len(holdings.job_request_ids),
+        image_rows=len(holdings.image_rows),
+        source_rows=len(holdings.source_rows),
+        request_copy_files=len(set(holdings.request_copy_keys)),
+        image_files=len({row.s3_key for row in holdings.image_rows}),
+        source_files=len({row.s3_key for row in holdings.source_rows}),
+        chunk_result_rows=len(holdings.chunk_result_ids),
+    )
+
+
+def purge_record(holdings: OcrDocumentHoldings) -> OcrPurgeRecord:
+    """The worker-log record of what the document's purge deletes (pure).
+
+    The same value for the dry run, the intent record and the completion record,
+    so the three name the same files. Keys are sorted and distinct per kind.
+    """
+    return OcrPurgeRecord(
+        document_id=holdings.document_id,
+        file_path=holdings.file_path,
+        counts=purge_counts(holdings),
+        request_copy_keys=tuple(sorted(set(holdings.request_copy_keys))),
+        image_keys=tuple(sorted({row.s3_key for row in holdings.image_rows})),
+        source_keys=tuple(sorted({row.s3_key for row in holdings.source_rows})),
+    )
+
+
+def cause_error_code(exc: BaseException) -> str | None:
+    """The provider error code or errno symbol of *exc*, or None (pure).
+
+    An ``OSError`` with an errno gives its symbol (``ENOENT``), never the bare
+    number. Otherwise a ``response`` mapping shaped like botocore's
+    ``ClientError.response`` gives ``response["Error"]["Code"]`` — duck-typed, so
+    this module never imports botocore and boto3 stays lazy.
+    """
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return errno.errorcode.get(exc.errno, f"errno {exc.errno}")
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        error = response.get("Error")
+        if isinstance(error, dict):
+            code = error.get("Code")
+            if isinstance(code, str) and code:
+                return code
+    return None
+
+
+class OcrPurgeDeleteError(Exception):
+    """A real purge's deletion of one document failed; no row of it was deleted.
+
+    Raised by :func:`execute_purge_document`, chained ``from`` the cause. The
+    type selects the recovery (Temporal retries the activity; a final failure
+    becomes the document's ``activity_failed`` outcome); ``stage`` says where it
+    failed, and the typed fields say how far it got. The activity shell logs the
+    fields at ERROR level and re-raises this exception unchanged.
+
+    The message (``str(self)``) deliberately names no stored-file key: it crosses
+    the activity boundary as the failure message and lands in the workflow's
+    ``OcrPurgeFailed.error_message``, where keys must never appear. Keys are on
+    the fields and in the worker log only.
+
+    ``failed_key`` is the key whose delete raised for ``STORED_FILES`` and None
+    for ``ROWS``; ``remaining_keys`` is empty for ``ROWS`` (every file was gone).
+    """
+
+    def __init__(
+        self,
+        *,
+        stage: OcrPurgeDeleteStage,
+        document_id: str,
+        file_path: str,
+        failed_key: str | None,
+        deleted_keys: tuple[str, ...],
+        remaining_keys: tuple[str, ...],
+        cause_type: str,
+        cause_code: str | None,
+    ) -> None:
+        self.stage = stage
+        self.document_id = document_id
+        self.file_path = file_path
+        self.failed_key = failed_key
+        self.deleted_keys = deleted_keys
+        self.remaining_keys = remaining_keys
+        self.cause_type = cause_type
+        self.cause_code = cause_code
+        cause = cause_type if cause_code is None else f"{cause_type} {cause_code}"
+        super().__init__(
+            f"{render_purge_delete_stage(stage)}: document {document_id} "
+            f"(file {file_path!r}); {len(deleted_keys)} stored file(s) deleted, "
+            f"{len(remaining_keys)} not attempted; cause {cause}. "
+            "Retry with `ocr purge --yes`; the worker log's ocr_purge_delete_failed "
+            "record names the keys."
+        )
+
+
+class OcrPurgeObserver(Protocol):
+    """Receives a document's :class:`OcrPurgeRecord` at a fixed point of its purge.
+
+    The seam the activity shell uses to write the worker-log record (the pure
+    functions never log). ``execute_purge_document`` calls its observer after
+    the holdings are assessed and before the first stored file is deleted;
+    ``execute_plan_document_purge`` calls its observer once with the plan.
+    """
+
+    def __call__(self, record: OcrPurgeRecord, /) -> None: ...
+
+
+def _observe_nothing(record: OcrPurgeRecord, /) -> None:
+    """The default observer: ignores the record."""
+
+
+class OcrPurgeSharedObserver(Protocol):
+    """Receives the :class:`OcrPurgeSharedFiles` of a purge refused for a shared file.
+
+    The route by which the shared keys reach the worker log without entering
+    the outcome. Both ``execute_*`` purge functions call it once, before
+    returning the ``SHARED_STORED_FILE`` failure.
+    """
+
+    def __call__(self, refusal: OcrPurgeSharedFiles, /) -> None: ...
+
+
+def _ignore_shared(refusal: OcrPurgeSharedFiles, /) -> None:
+    """The default shared-file observer: ignores the refusal."""
+
+
+def shared_file_failure(refusal: OcrPurgeSharedFiles) -> OcrPurgeFailed:
+    """The outcome of a shared-file refusal (pure): the reason, and no key."""
+    return OcrPurgeFailed(
+        document_id=refusal.document_id, reason=OcrPurgeFailureReason.SHARED_STORED_FILE
+    )
+
+
+def shared_stored_keys(
+    holdings: OcrDocumentHoldings,
+    naming_image_rows: Iterable[OcrStoredRow],
+    naming_source_rows: Iterable[OcrStoredRow],
+) -> tuple[str, ...]:
+    """The document's stored-file keys that a row outside the document also names (pure).
+
+    *naming_image_rows* / *naming_source_rows* are every row naming one of the
+    document's keys; a row that is not one of the document's own rows (by
+    primary key, per table) needs the file, so deleting it would break that row.
+    Sorted and distinct; empty when nothing is shared.
+    """
+    own_images = {row.row_id for row in holdings.image_rows}
+    own_sources = {row.row_id for row in holdings.source_rows}
+    shared = {row.s3_key for row in naming_image_rows if row.row_id not in own_images} | {
+        row.s3_key for row in naming_source_rows if row.row_id not in own_sources
+    }
+    return tuple(sorted(shared))
+
+
+def _assess_document_for_purge(
+    conn: Connection,
+    blobs: S3Blobs,
+    document_id: str,
+    *,
+    lock: bool,
+) -> OcrDocumentHoldings | OcrPurgeSkipped | OcrPurgeSharedFiles:
+    """Steps 1 to 3 of a document's purge, in the caller's transaction.
+
+    1. Read (with *lock*: lock) the ``ocr_results`` row — absent or unmarked is a
+       skip. 2. Collect what the document holds. 3. Refuse when any of its
+       stored-file keys is also named by a row of another document. Deletes
+       nothing; the real purge and the dry run both start here.
+    """
+    from ocr.store import read_ocr_result_mark, select_purge_candidate_rows, select_rows_naming_keys
+
+    result_row = read_ocr_result_mark(conn, document_id, for_update=lock)
+    if result_row is None:
+        return OcrPurgeSkipped(document_id=document_id, reason=OcrPurgeSkipReason.NOT_FOUND)
+    if not result_row.marked:
+        return OcrPurgeSkipped(document_id=document_id, reason=OcrPurgeSkipReason.NOT_MARKED)
+
+    holdings = document_holdings(
+        document_id,
+        select_purge_candidate_rows(conn, document_id),
+        lambda request_id: blobs.build_key(request_copy_blob_id(request_id)),
+        file_path=result_row.file_path,
+    )
+    naming_images, naming_sources = select_rows_naming_keys(conn, stored_file_keys(holdings))
+    shared = shared_stored_keys(holdings, naming_images, naming_sources)
+    if shared:
+        return OcrPurgeSharedFiles(
+            document_id=document_id, file_path=holdings.file_path, shared_keys=shared
+        )
+    return holdings
+
+
+def execute_list_marked_documents(engine: Engine) -> list[str]:
+    """The id of every document marked for removal, sorted (the purge's work list)."""
+    from ocr.store import get_marked_document_ids
+
+    return sorted(get_marked_document_ids(engine))
+
+
+def execute_plan_document_purge(
+    engine: Engine,
+    blobs: S3Blobs,
+    document_id: str,
+    *,
+    on_plan: OcrPurgeObserver = _observe_nothing,
+    on_shared: OcrPurgeSharedObserver = _ignore_shared,
+) -> OcrPurgePlanned | OcrPurgeSkipped | OcrPurgeFailed:
+    """Dry run for one document: the purge's reads, no lock, no deletes.
+
+    Returns ``planned`` with the counts a real purge of the same state would
+    report as deleted, or the same skip/failure the real purge would return.
+    The stored-file counts are what the database implies exists; S3 is not read.
+    *on_plan* receives the :class:`OcrPurgeRecord` of a planned document (and is
+    not called for a skip or failure); the keys reach it and nothing else.
+    *on_shared* receives the shared keys of a document refused for a shared
+    stored file, which is returned as a keyless ``failed`` outcome.
+    """
+    with engine.connect() as conn:
+        assessed = _assess_document_for_purge(conn, blobs, document_id, lock=False)
+        conn.rollback()
+    match assessed:
+        case OcrPurgeSkipped():
+            return assessed
+        case OcrPurgeSharedFiles():
+            on_shared(assessed)
+            return shared_file_failure(assessed)
+        case OcrDocumentHoldings():
+            on_plan(purge_record(assessed))
+            return OcrPurgePlanned(
+                document_id=document_id,
+                file_path=assessed.file_path,
+                counts=purge_counts(assessed),
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def execute_purge_document(
+    engine: Engine,
+    blobs: S3Blobs,
+    document_id: str,
+    *,
+    on_intent: OcrPurgeObserver = _observe_nothing,
+    on_shared: OcrPurgeSharedObserver = _ignore_shared,
+) -> OcrPurgePurged | OcrPurgeSkipped | OcrPurgeFailed:
+    """Purge one marked document: its stored files, then its rows, under one row lock.
+
+    In one transaction: lock the document's ``ocr_results`` row and check the
+    mark; collect its holdings; refuse a shared stored file; delete every stored
+    file; delete the image rows, source rows, job lines and leftover chunk
+    ``ocr_results`` rows, then the document's own ``ocr_results`` row; commit.
+    A stored-file delete that raises becomes an :class:`OcrPurgeDeleteError`
+    (stage ``STORED_FILES``) that propagates out
+    of the transaction, which rolls back having deleted no row — the document
+    stays marked and still names every file, and the next purge finishes it
+    (deleting an already-absent S3 object succeeds). A failure of the row
+    deletes or the commit after every file is gone becomes an
+    :class:`OcrPurgeDeleteError` at stage ``ROWS``; it too rolls back. Either
+    exception is left to
+    Temporal's retry policy; the workflow turns a final failure into this
+    document's ``failed`` outcome.
+
+    *on_intent* receives the document's :class:`OcrPurgeRecord` after the
+    holdings are assessed and before the first stored file is deleted — the
+    shell writes it to the worker log as the record that survives a crash
+    between the deletes and the commit. It is not called for a skip or a
+    failure. If *on_intent* raises, nothing is deleted. The return value is
+    committed when this function returns, so a caller that logs completion
+    after the return logs after the commit. *on_shared* is as in
+    :func:`execute_plan_document_purge`.
+    """
+    from ocr.store import delete_purged_document_rows
+
+    # Set once every stored file is gone: from then on, a failure of the row
+    # deletes or of the commit is the ROWS stage. None means no file was touched.
+    files_gone: tuple[str, ...] | None = None
+    holdings: OcrDocumentHoldings | None = None
+    try:
+        with engine.begin() as conn:
+            assessed = _assess_document_for_purge(conn, blobs, document_id, lock=True)
+            match assessed:
+                case OcrPurgeSkipped():
+                    return assessed
+                case OcrPurgeSharedFiles():
+                    on_shared(assessed)
+                    return shared_file_failure(assessed)
+                case OcrDocumentHoldings():
+                    holdings = assessed
+                case _ as unreachable:
+                    assert_never(unreachable)
+            on_intent(purge_record(holdings))
+            files_gone = _delete_stored_files(blobs, holdings)
+            delete_purged_document_rows(
+                conn,
+                document_id=document_id,
+                image_ids=tuple(row.row_id for row in holdings.image_rows),
+                source_ids=tuple(row.row_id for row in holdings.source_rows),
+                request_ids=holdings.job_request_ids,
+                chunk_result_ids=holdings.chunk_result_ids,
+            )
+        # Leaving the block committed the transaction.
+    except OcrPurgeDeleteError:
+        raise
+    except Exception as exc:
+        if files_gone is None or holdings is None:
+            raise
+        raise OcrPurgeDeleteError(
+            stage=OcrPurgeDeleteStage.ROWS,
+            document_id=document_id,
+            file_path=holdings.file_path,
+            failed_key=None,
+            deleted_keys=files_gone,
+            remaining_keys=(),
+            cause_type=type(exc).__name__,
+            cause_code=cause_error_code(exc),
+        ) from exc
+    return OcrPurgePurged(
+        document_id=document_id,
+        file_path=holdings.file_path,
+        counts=purge_counts(holdings),
+    )
+
+
+def _delete_stored_files(blobs: S3Blobs, holdings: OcrDocumentHoldings) -> tuple[str, ...]:
+    """Delete every stored file of *holdings*, in key order; return the keys deleted.
+
+    The first delete that raises becomes an :class:`OcrPurgeDeleteError` at the
+    ``STORED_FILES`` stage, chained from the cause, naming the failing key, the
+    keys deleted before it and the keys not attempted.
+    """
+    keys = stored_file_keys(holdings)
+    for index, key in enumerate(keys):
+        try:
+            blobs.delete(key)
+        except Exception as exc:
+            raise OcrPurgeDeleteError(
+                stage=OcrPurgeDeleteStage.STORED_FILES,
+                document_id=holdings.document_id,
+                file_path=holdings.file_path,
+                failed_key=key,
+                deleted_keys=keys[:index],
+                remaining_keys=keys[index + 1 :],
+                cause_type=type(exc).__name__,
+                cause_code=cause_error_code(exc),
+            ) from exc
+    return keys
+
+
+# ---------------------------------------------------------------------------
+# Diagnose — pure classification over a snapshot (``ocr diagnose``)
+# ---------------------------------------------------------------------------
+
+
+def _has_text_row(document_id: str, result_ids: Collection[str]) -> bool:
+    """Whether *document_id* — itself, or for a chunk id its parent — has a text row.
+
+    The chunk→parent rule is :func:`source_lookup_ids`'s, as everywhere else.
+    """
+    return any(candidate in result_ids for candidate in source_lookup_ids(document_id))
+
+
+def _owning_document(document_id: str | None) -> str | None:
+    """The document a row belongs to after the chunk rule, or None for no id.
+
+    A chunk id resolves to its parent (the last of :func:`source_lookup_ids`),
+    so two rows of one document under different chunk ids share an owner.
+    """
+    if not document_id:
+        return None
+    return source_lookup_ids(document_id)[-1]
+
+
+def _stored_finding(table: OcrTable, row: OcrStoredRow) -> OcrDiagnoseRow:
+    return OcrDiagnoseRow(
+        table=table, row_id=row.row_id, document_id=row.document_id, s3_key=row.s3_key
+    )
+
+
+def _shared_key_findings(
+    image_rows: Iterable[OcrStoredRow], source_rows: Iterable[OcrStoredRow]
+) -> tuple[OcrDiagnoseRow, ...]:
+    """Every row naming a key that is check 6's finding (pure).
+
+    A key is a finding when the rows naming it belong to more than one document
+    (after the chunk rule), or to a document and to no document. Two rows of
+    the same document, or two rows of no document, are not a finding by this
+    check (the latter is check 1/2's).
+    """
+    named: list[tuple[OcrTable, OcrStoredRow]] = [
+        *((OcrTable.OCR_IMAGES, row) for row in image_rows),
+        *((OcrTable.OCR_FILE_CONTENT_BLOBS, row) for row in source_rows),
+    ]
+    owners_by_key: dict[str, set[str | None]] = {}
+    for _table, row in named:
+        owners_by_key.setdefault(row.s3_key, set()).add(_owning_document(row.document_id))
+    shared = {
+        key
+        for key, owners in owners_by_key.items()
+        if len(owners - {None}) > 1 or (None in owners and len(owners) > 1)
+    }
+    return tuple(_stored_finding(table, row) for table, row in named if row.s3_key in shared)
+
+
+def diagnose_findings(
+    snapshot: OcrDiagnoseSnapshot,
+) -> dict[OcrDiagnoseCheck, tuple[OcrDiagnoseRow, ...]]:
+    """Every finding row per check, unsorted and uncapped (pure)."""
+    result_ids = frozenset(snapshot.result_document_ids)
+    stored = [
+        *((OcrTable.OCR_IMAGES, row) for row in snapshot.image_rows),
+        *((OcrTable.OCR_FILE_CONTENT_BLOBS, row) for row in snapshot.source_rows),
+    ]
+    return {
+        OcrDiagnoseCheck.SOURCE_ROW_WITHOUT_DOCUMENT: tuple(
+            _stored_finding(OcrTable.OCR_FILE_CONTENT_BLOBS, row)
+            for row in snapshot.source_rows
+            if not row.document_id
+        ),
+        OcrDiagnoseCheck.IMAGE_ROW_WITHOUT_DOCUMENT: tuple(
+            _stored_finding(OcrTable.OCR_IMAGES, row)
+            for row in snapshot.image_rows
+            if not row.document_id
+        ),
+        OcrDiagnoseCheck.STORED_ROW_WITHOUT_TEXT: tuple(
+            _stored_finding(table, row)
+            for table, row in stored
+            if row.document_id and not _has_text_row(row.document_id, result_ids)
+        ),
+        OcrDiagnoseCheck.SUCCEEDED_JOB_WITHOUT_TEXT: tuple(
+            OcrDiagnoseRow(
+                table=OcrTable.OCR_JOB_STATUS,
+                row_id=line.request_id,
+                document_id=line.document_id,
+                s3_key=None,
+            )
+            for line in snapshot.job_lines
+            if line.status == OcrProcessingStatus.STORED
+            and not (line.document_id and _has_text_row(line.document_id, result_ids))
+        ),
+        OcrDiagnoseCheck.CHUNK_TEXT_WITH_PARENT: tuple(
+            OcrDiagnoseRow(
+                table=OcrTable.OCR_RESULTS, row_id=result_id, document_id=result_id, s3_key=None
+            )
+            for result_id in snapshot.result_document_ids
+            if len(lookup := source_lookup_ids(result_id)) > 1 and lookup[-1] in result_ids
+        ),
+        OcrDiagnoseCheck.SHARED_STORED_FILE_KEY: _shared_key_findings(
+            snapshot.image_rows, snapshot.source_rows
+        ),
+    }
+
+
+def build_diagnose_report(
+    snapshot: OcrDiagnoseSnapshot, *, now: datetime, rows_per_check: int
+) -> OcrDiagnoseReport:
+    """The diagnose report (pure): every check in enum order, true totals, the
+    first *rows_per_check* rows of each ordered by table then primary key, the
+    snapshot time *now* (passed in), and what was not checked."""
+    findings = diagnose_findings(snapshot)
+    checks = []
+    for check in OcrDiagnoseCheck:
+        rows = sorted(findings[check], key=lambda row: (row.table.value, row.row_id))
+        checks.append(
+            OcrDiagnoseCheckResult(check=check, total=len(rows), rows=rows[:rows_per_check])
+        )
+    return OcrDiagnoseReport(
+        taken_at=now,
+        rows_per_check=rows_per_check,
+        checks=checks,
+        not_checked=list(OcrDiagnoseNotChecked),
+    )
+
+
+def execute_diagnose(engine: Engine, *, now: datetime) -> OcrDiagnoseReport:
+    """Read the snapshot (one read-only transaction) and classify it. No blob call."""
+    from ocr.store import read_diagnose_snapshot
+
+    return build_diagnose_report(
+        read_diagnose_snapshot(engine), now=now, rows_per_check=DIAGNOSE_ROWS_PER_CHECK
     )
 
 
@@ -998,6 +1588,114 @@ def _derive_status(
 
 
 # ---------------------------------------------------------------------------
+# Imperative shell — the purge's worker-log records (owner directive 2026-12-13)
+# ---------------------------------------------------------------------------
+
+#: Event names of the purge's worker-log records. Stable: tests and log readers
+#: key on them.
+PURGE_EVENT_PLANNED = "ocr_purge_planned"
+PURGE_EVENT_INTENT = "ocr_purge_intent"
+PURGE_EVENT_COMPLETED = "ocr_purge_completed"
+PURGE_EVENT_SKIPPED = "ocr_purge_skipped"
+PURGE_EVENT_FAILED = "ocr_purge_failed"
+
+
+def _log_purge_event(event: str, fields: Mapping[str, object]) -> None:
+    """Write one purge record to the worker log, readable and machine-readable.
+
+    The ocr file handler's format (``sax_platform.logging.LOG_FORMAT``) prints
+    only the message, never ``extra`` attributes, so the message itself carries
+    every field: ``<event> <JSON object>`` with sorted keys (JSON also escapes
+    any control character a file path might hold, so one record stays one
+    line). The same fields ride as ``extra`` — ``purge_event`` (the event name)
+    and ``purge_fields`` (the mapping) — for in-process readers.
+    """
+    logger.info(
+        "%s %s",
+        event,
+        json.dumps(fields, sort_keys=True),
+        extra={"purge_event": event, "purge_fields": dict(fields)},
+    )
+
+
+PURGE_EVENT_DELETE_FAILED = "ocr_purge_delete_failed"
+
+
+def _log_purge_delete_error(err: OcrPurgeDeleteError) -> None:
+    """Write one ERROR record for a failed deletion attempt, then return.
+
+    Same shape as the other purge records — ``<event> <JSON>`` in the message,
+    ``purge_event`` / ``purge_fields`` as ``extra`` — so the fields reach the
+    written log line. ``failed_key`` appears for the ``stored_files`` stage only;
+    ``error_code`` only when the cause carried a provider code or errno.
+    """
+    fields: dict[str, object] = {
+        "document_id": err.document_id,
+        "file_path": err.file_path,
+        "stage": err.stage.value,
+        "deleted_keys": list(err.deleted_keys),
+        "remaining_keys": list(err.remaining_keys),
+        "error_type": err.cause_type,
+    }
+    if err.failed_key is not None:
+        fields["failed_key"] = err.failed_key
+    if err.cause_code is not None:
+        fields["error_code"] = err.cause_code
+    logger.error(
+        "%s %s",
+        PURGE_EVENT_DELETE_FAILED,
+        json.dumps(fields, sort_keys=True),
+        extra={"purge_event": PURGE_EVENT_DELETE_FAILED, "purge_fields": fields},
+    )
+
+
+def _log_shared_refusal(refusal: OcrPurgeSharedFiles, *, dry_run: bool) -> None:
+    """Write the ``ocr_purge_failed`` record of a shared-file refusal, with its keys."""
+    _log_purge_event(
+        PURGE_EVENT_FAILED,
+        {
+            "dry_run": dry_run,
+            "document_id": refusal.document_id,
+            "file_path": refusal.file_path,
+            "reason": OcrPurgeFailureReason.SHARED_STORED_FILE.value,
+            "shared_keys": list(refusal.shared_keys),
+        },
+    )
+
+
+def _purge_record_fields(record: OcrPurgeRecord, *, dry_run: bool) -> dict[str, object]:
+    return {
+        "dry_run": dry_run,
+        "document_id": record.document_id,
+        "file_path": record.file_path,
+        "counts": record.counts.model_dump(),
+        "request_copy_keys": list(record.request_copy_keys),
+        "image_keys": list(record.image_keys),
+        "source_keys": list(record.source_keys),
+    }
+
+
+def _log_purge_outcome(
+    outcome: OcrPurgePlanned | OcrPurgePurged | OcrPurgeSkipped | OcrPurgeFailed,
+    *,
+    dry_run: bool,
+) -> None:
+    """Log a skipped outcome. Planned/purged are logged with their
+    :class:`OcrPurgeRecord`, and a shared-file failure with its
+    :class:`OcrPurgeSharedFiles`, by the caller's observers instead."""
+    match outcome:
+        case OcrPurgePlanned() | OcrPurgePurged() | OcrPurgeFailed():
+            return
+        case OcrPurgeSkipped(document_id=document_id, reason=skip_reason):
+            _log_purge_event(
+                PURGE_EVENT_SKIPPED,
+                {"dry_run": dry_run, "document_id": document_id, "reason": skip_reason.value},
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+# ---------------------------------------------------------------------------
 # Imperative shell — class-based Temporal activities (T3.6 composition root)
 # ---------------------------------------------------------------------------
 
@@ -1019,7 +1717,7 @@ class OcrStoreActivities:
     by-name activity mocks in the workflow tests.
 
     **Sync by default, async only where something is genuinely awaited.**
-    Thirteen of these sixteen are plain ``def`` and therefore run on the
+    Seventeen of these twenty are plain ``def`` and therefore run on the
     worker's activity thread pool (``sax_platform.temporal.worker``), not on
     its event loop. That is not a style choice: their bodies are blocking I/O —
     a file read, a boto3 put, a query on a sync SQLAlchemy engine — and an
@@ -1238,6 +1936,87 @@ class OcrStoreActivities:
         created_after = tracker_created_after(datetime.now(UTC))
         statuses = await self._mistral.list_batch_statuses(created_after=created_after)
         return {batch_id: status.value for batch_id, status in statuses.items()}
+
+    @activity.defn
+    def list_marked_ocr_documents(self) -> list[str]:
+        """Activity: the sorted ids of every document marked for removal (purge work list)."""
+        return execute_list_marked_documents(self._engine)
+
+    @activity.defn
+    def plan_ocr_document_purge(self, document_id: str) -> OcrPurgeDocumentResult:
+        """Activity: dry-run one document's purge — the same reads, nothing deleted.
+
+        Logs one ``ocr_purge_planned`` record (document id, file path, counts,
+        every stored-file key) for a planned document, or one skipped/failed
+        record. The keys go to the log only, never into the result.
+        """
+
+        def log_plan(record: OcrPurgeRecord, /) -> None:
+            _log_purge_event(PURGE_EVENT_PLANNED, _purge_record_fields(record, dry_run=True))
+
+        def log_shared(refusal: OcrPurgeSharedFiles, /) -> None:
+            _log_shared_refusal(refusal, dry_run=True)
+
+        outcome = execute_plan_document_purge(
+            self._engine, self._blobs, document_id, on_plan=log_plan, on_shared=log_shared
+        )
+        _log_purge_outcome(outcome, dry_run=True)
+        return OcrPurgeDocumentResult(outcome=outcome)
+
+    @activity.defn
+    def purge_ocr_document(self, document_id: str) -> OcrPurgeDocumentResult:
+        """Activity: purge one marked document — stored files first, rows after, one lock.
+
+        Irreversible. A raised error (S3 or database) leaves every row of the
+        document in place and is retried by the workflow's retry policy.
+
+        The durable record of what was destroyed: an ``ocr_purge_intent`` record
+        (document id, file path, counts, every stored-file key) before the first
+        stored file is deleted, and an ``ocr_purge_completed`` record with the
+        same fields after the rows commit. A delete that raises leaves the
+        intent record and no completion record. A skip or shared-file failure
+        logs one ``ocr_purge_skipped`` / ``ocr_purge_failed`` record instead.
+        """
+        intents: list[OcrPurgeRecord] = []
+
+        def log_shared(refusal: OcrPurgeSharedFiles, /) -> None:
+            _log_shared_refusal(refusal, dry_run=False)
+
+        def log_intent(record: OcrPurgeRecord, /) -> None:
+            _log_purge_event(PURGE_EVENT_INTENT, _purge_record_fields(record, dry_run=False))
+            intents.append(record)
+
+        try:
+            outcome = execute_purge_document(
+                self._engine,
+                self._blobs,
+                document_id,
+                on_intent=log_intent,
+                on_shared=log_shared,
+            )
+        except OcrPurgeDeleteError as err:
+            _log_purge_delete_error(err)
+            raise
+        # execute_purge_document has returned, so its transaction has committed.
+        if isinstance(outcome, OcrPurgePurged):
+            for record in intents:
+                _log_purge_event(PURGE_EVENT_COMPLETED, _purge_record_fields(record, dry_run=False))
+        _log_purge_outcome(outcome, dry_run=False)
+        return OcrPurgeDocumentResult(outcome=outcome)
+
+    @activity.defn
+    def diagnose_ocr_store(self) -> OcrDiagnoseReport:
+        """Activity: the read-only diagnose report over the four ocr tables.
+
+        One read transaction; no row is written and the blob client is not
+        called. The snapshot time is taken here (the core takes it as a value).
+        """
+        report = execute_diagnose(self._engine, now=datetime.now(UTC))
+        logger.info(
+            "ocr diagnose: %s",
+            ", ".join(f"{result.check.value}={result.total}" for result in report.checks),
+        )
+        return report
 
     @activity.defn
     def record_tracker_heartbeat(self, input: TrackerHeartbeatInput) -> None:

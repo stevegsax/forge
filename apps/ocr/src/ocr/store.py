@@ -26,17 +26,25 @@ from sax_platform.db import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from ocr.models import (
+    OcrDiagnoseSnapshot,
+    OcrJobLineRow,
+    OcrPurgeCandidateRows,
+    OcrResultMarkRow,
+    OcrStoredRow,
+    SourceBlobRef,
+)
+
 # ``OcrProcessingStatus`` lives in the pure model module (imports flow inward);
 # store.py re-exposes it via this import so ``from ocr.store import
 # OcrProcessingStatus`` keeps working.
 from ocr.models import OcrProcessingStatus as OcrProcessingStatus
-from ocr.models import SourceBlobRef
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
 
     from sax_platform.contracts.s3_blobs import S3Blobs
-    from sqlalchemy import Engine
+    from sqlalchemy import Connection, Engine
     from sqlalchemy.dialects.postgresql import Insert as PostgresInsert
     from sqlalchemy.dialects.sqlite import Insert as SQLiteInsert
 
@@ -662,6 +670,210 @@ def get_ocr_job_status(engine: Engine, request_id: str) -> dict[str, Any] | None
     with engine.connect() as conn:
         row = conn.execute(t.select().where(t.c.request_id == request_id)).mappings().first()
         return dict(row) if row is not None else None
+
+
+# ---------------------------------------------------------------------------
+# Purge of marked documents (``ocr purge``). Connection-level: the caller owns the
+# transaction, so the mark check, the reads and the deletes of one document can
+# run under the one ``ocr_results`` row lock taken by :func:`read_ocr_result_mark`.
+# These deliberately do not reuse ``delete_file_content`` /
+# ``delete_ocr_images_by_document``: those delete rows BEFORE stored files, which
+# strands the files under names nothing records if the S3 delete then fails.
+# ---------------------------------------------------------------------------
+
+
+def read_ocr_result_mark(
+    conn: Connection, document_id: str, *, for_update: bool
+) -> OcrResultMarkRow | None:
+    """The mark and file path of *document_id*'s ``ocr_results`` row, or None.
+
+    With *for_update* the row is locked (``SELECT … FOR UPDATE``) until the
+    caller's transaction ends, so an ``ocr unmark`` of the same document waits
+    and then finds no row. SQLite ignores the lock clause (it serializes writers
+    at the database level instead); Postgres honours it.
+    """
+    t = _OCR_RESULTS_TABLE
+    stmt = sa.select(t.c.marked_for_removal, t.c.file_path).where(t.c.document_id == document_id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    row = conn.execute(stmt).one_or_none()
+    if row is None:
+        return None
+    return OcrResultMarkRow(marked=bool(row.marked_for_removal), file_path=row.file_path)
+
+
+def _id_or_chunk_of(column: sa.Column[Any], document_id: str) -> sa.ColumnElement[bool]:
+    """``column`` is *document_id* or starts with ``<document_id>__chunk_`` (escaped).
+
+    A superset filter only: the caller applies the exact chunk rule to the rows.
+    ``autoescape`` makes the ``_`` in the suffix (a LIKE wildcard) literal.
+    """
+    return sa.or_(
+        column == document_id,
+        column.startswith(f"{document_id}__chunk_", autoescape=True),
+    )
+
+
+def select_purge_candidate_rows(conn: Connection, document_id: str) -> OcrPurgeCandidateRows:
+    """Job lines, image rows and source rows whose document id is *document_id* or
+    looks like one of its chunk ids. Ordered by primary key, so the result is stable.
+    """
+    js = _OCR_JOB_STATUS_TABLE
+    im = _OCR_IMAGES_TABLE
+    fb = _FILE_CONTENT_BLOBS_TABLE
+    rt = _OCR_RESULTS_TABLE
+    result_document_ids = conn.execute(
+        sa.select(rt.c.document_id)
+        .where(_id_or_chunk_of(rt.c.document_id, document_id))
+        .order_by(rt.c.document_id)
+    ).scalars()
+    job_lines = conn.execute(
+        sa.select(js.c.request_id, js.c.document_id)
+        .where(_id_or_chunk_of(js.c.document_id, document_id))
+        .order_by(js.c.request_id)
+    ).all()
+    image_rows = conn.execute(
+        sa.select(im.c.id, im.c.document_id, im.c.s3_key)
+        .where(_id_or_chunk_of(im.c.document_id, document_id))
+        .order_by(im.c.id)
+    ).all()
+    source_rows = conn.execute(
+        sa.select(fb.c.id, fb.c.document_id, fb.c.s3_key)
+        .where(_id_or_chunk_of(fb.c.document_id, document_id))
+        .order_by(fb.c.id)
+    ).all()
+    return OcrPurgeCandidateRows(
+        job_lines=tuple((row.request_id, row.document_id) for row in job_lines),
+        result_document_ids=tuple(result_document_ids),
+        image_rows=tuple(
+            OcrStoredRow(row_id=row.id, document_id=row.document_id, s3_key=row.s3_key)
+            for row in image_rows
+        ),
+        source_rows=tuple(
+            OcrStoredRow(row_id=row.id, document_id=row.document_id, s3_key=row.s3_key)
+            for row in source_rows
+        ),
+    )
+
+
+def select_rows_naming_keys(
+    conn: Connection, s3_keys: Collection[str]
+) -> tuple[tuple[OcrStoredRow, ...], tuple[OcrStoredRow, ...]]:
+    """Every ``(image rows, source rows)`` whose ``s3_key`` is one of *s3_keys*.
+
+    The caller compares them against the rows it is about to delete: a row here
+    that is not one of those names a stored file another document still needs.
+    """
+    keys = tuple(dict.fromkeys(s3_keys))
+    if not keys:
+        return (), ()
+    im = _OCR_IMAGES_TABLE
+    fb = _FILE_CONTENT_BLOBS_TABLE
+    image_rows = conn.execute(
+        sa.select(im.c.id, im.c.document_id, im.c.s3_key)
+        .where(im.c.s3_key.in_(keys))
+        .order_by(im.c.id)
+    ).all()
+    source_rows = conn.execute(
+        sa.select(fb.c.id, fb.c.document_id, fb.c.s3_key)
+        .where(fb.c.s3_key.in_(keys))
+        .order_by(fb.c.id)
+    ).all()
+    return (
+        tuple(
+            OcrStoredRow(row_id=row.id, document_id=row.document_id, s3_key=row.s3_key)
+            for row in image_rows
+        ),
+        tuple(
+            OcrStoredRow(row_id=row.id, document_id=row.document_id, s3_key=row.s3_key)
+            for row in source_rows
+        ),
+    )
+
+
+def delete_purged_document_rows(
+    conn: Connection,
+    *,
+    document_id: str,
+    image_ids: Collection[str],
+    source_ids: Collection[str],
+    request_ids: Collection[str],
+    chunk_result_ids: Collection[str],
+) -> None:
+    """Delete one purged document's rows, the ``ocr_results`` row last.
+
+    Order: image rows, source rows, job lines, the leftover chunk
+    ``ocr_results`` rows (*chunk_result_ids*), then the marked ``ocr_results``
+    row. Runs in the caller's transaction — after the stored files are gone —
+    so the rows commit away together or not at all.
+    """
+    if image_ids:
+        im = _OCR_IMAGES_TABLE
+        conn.execute(sa.delete(im).where(im.c.id.in_(tuple(image_ids))))
+    if source_ids:
+        fb = _FILE_CONTENT_BLOBS_TABLE
+        conn.execute(sa.delete(fb).where(fb.c.id.in_(tuple(source_ids))))
+    if request_ids:
+        js = _OCR_JOB_STATUS_TABLE
+        conn.execute(sa.delete(js).where(js.c.request_id.in_(tuple(request_ids))))
+    rt = _OCR_RESULTS_TABLE
+    if chunk_result_ids:
+        conn.execute(sa.delete(rt).where(rt.c.document_id.in_(tuple(chunk_result_ids))))
+    conn.execute(sa.delete(rt).where(rt.c.document_id == document_id))
+
+
+# ---------------------------------------------------------------------------
+# Diagnose (``ocr diagnose``) — read-only
+# ---------------------------------------------------------------------------
+
+
+def read_diagnose_snapshot(engine: Engine) -> OcrDiagnoseSnapshot:
+    """Read the four tables the diagnose classifies, in one read transaction.
+
+    Read-only: four SELECTs, no write. On Postgres the transaction is
+    ``REPEATABLE READ`` and read-only, so all four reads see one snapshot; on
+    SQLite (the test store) the connection's default isolation applies, which
+    is already serializable. Each table is ordered by primary key.
+    """
+    rt = _OCR_RESULTS_TABLE
+    js = _OCR_JOB_STATUS_TABLE
+    im = _OCR_IMAGES_TABLE
+    fb = _FILE_CONTENT_BLOBS_TABLE
+    with engine.connect() as base:
+        conn = (
+            base.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
+            if engine.dialect.name == "postgresql"
+            else base
+        )
+        with conn.begin():
+            result_ids = conn.execute(
+                sa.select(rt.c.document_id).order_by(rt.c.document_id)
+            ).scalars()
+            result_document_ids = tuple(result_ids)
+            job_lines = conn.execute(
+                sa.select(js.c.request_id, js.c.document_id, js.c.status).order_by(js.c.request_id)
+            ).all()
+            image_rows = conn.execute(
+                sa.select(im.c.id, im.c.document_id, im.c.s3_key).order_by(im.c.id)
+            ).all()
+            source_rows = conn.execute(
+                sa.select(fb.c.id, fb.c.document_id, fb.c.s3_key).order_by(fb.c.id)
+            ).all()
+    return OcrDiagnoseSnapshot(
+        result_document_ids=result_document_ids,
+        job_lines=tuple(
+            OcrJobLineRow(request_id=row.request_id, document_id=row.document_id, status=row.status)
+            for row in job_lines
+        ),
+        image_rows=tuple(
+            OcrStoredRow(row_id=row.id, document_id=row.document_id, s3_key=row.s3_key)
+            for row in image_rows
+        ),
+        source_rows=tuple(
+            OcrStoredRow(row_id=row.id, document_id=row.document_id, s3_key=row.s3_key)
+            for row in source_rows
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
