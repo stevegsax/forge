@@ -42,6 +42,7 @@ from ocr.models import (
     OcrListJobsInput,
     OcrListJobsResult,
     OcrMarkResult,
+    OcrMarkScope,
     OcrParseResult,
     OcrProcessingStatus,
     OcrReadStoreInput,
@@ -576,6 +577,24 @@ def is_marked_for_removal(document_id: str, marked_ids: Collection[str]) -> bool
     return any(candidate in marked_ids for candidate in source_lookup_ids(document_id))
 
 
+def in_mark_scope(document_id: str, marked_ids: Collection[str], scope: OcrMarkScope) -> bool:
+    """Whether a listing row for *document_id* is kept under the mark *scope*.
+
+    ``ALL`` keeps every row; ``MARKED`` keeps the rows :func:`is_marked_for_removal`
+    calls marked; ``UNMARKED`` keeps the rest. *marked_ids* is not consulted for
+    ``ALL``, so a caller may pass an empty collection without querying it.
+    """
+    match scope:
+        case OcrMarkScope.ALL:
+            return True
+        case OcrMarkScope.MARKED:
+            return is_marked_for_removal(document_id, marked_ids)
+        case OcrMarkScope.UNMARKED:
+            return not is_marked_for_removal(document_id, marked_ids)
+        case _:
+            assert_never(scope)
+
+
 def source_candidate_ids(document_ids: Iterable[str]) -> tuple[str, ...]:
     """Every id worth querying for the source blobs of *document_ids*, deduplicated.
 
@@ -728,6 +747,7 @@ def _job_entry(
     """One listing row, with its retained source blob attached when there is one."""
     source = resolve_source_blob(row["document_id"], blobs_by_document)
     return OcrJobEntry(
+        request_id=row["request_id"],
         file_path=row["file_path"],
         document_id=row["document_id"],
         status=status,
@@ -738,7 +758,11 @@ def _job_entry(
 
 
 def execute_list_ocr_jobs(
-    engine: Engine, *, limit: int = 50, status_filter: str = "", marked_only: bool = False
+    engine: Engine,
+    *,
+    limit: int = 50,
+    status_filter: str = "",
+    mark_scope: OcrMarkScope = OcrMarkScope.UNMARKED,
 ) -> OcrListJobsResult:
     """List OCR submissions: OCR's own status table joined to the platform batch_jobs.
 
@@ -759,11 +783,13 @@ def execute_list_ocr_jobs(
     ``--limit 10 --status errored`` returns up to 10 errored rows rather than
     filtering an arbitrary 10 unfiltered ones.
 
-    ``marked_only``, when true, keeps only rows whose document is marked for
-    removal (:func:`is_marked_for_removal` — a chunk row counts when its parent is
-    marked). The mark lives on ``ocr_results``, so it costs one extra query
-    (:func:`~ocr.store.get_marked_document_ids`), issued only when ``marked_only``
-    is set. It composes with ``status_filter`` (both apply), and ``limit`` is
+    ``mark_scope`` selects rows by removal mark (:func:`in_mark_scope`; a chunk row
+    counts as marked when its parent is, per :func:`is_marked_for_removal`): the
+    default ``UNMARKED`` leaves marked rows out, ``MARKED`` keeps only them, and
+    ``ALL`` applies no mark filter. The mark lives on ``ocr_results``, so every
+    scope but ``ALL`` — including the default path — costs one extra query
+    (:func:`~ocr.store.get_marked_document_ids`); ``ALL`` skips it. The scope
+    composes with ``status_filter`` (both apply, status first), and ``limit`` is
     still applied last, to the rows both filters kept.
 
     Each returned row also carries the retained original upload's
@@ -811,11 +837,10 @@ def execute_list_ocr_jobs(
     ]
     if derived_filter is not None:
         listed = [pair for pair in listed if pair[1] == derived_filter]
-    if marked_only:
-        marked_ids = get_marked_document_ids(engine)
-        listed = [
-            pair for pair in listed if is_marked_for_removal(pair[0]["document_id"], marked_ids)
-        ]
+    marked_ids = frozenset() if mark_scope is OcrMarkScope.ALL else get_marked_document_ids(engine)
+    listed = [
+        pair for pair in listed if in_mark_scope(pair[0]["document_id"], marked_ids, mark_scope)
+    ]
     listed = listed[:limit]
 
     blobs_by_document = get_source_blobs_for_documents(
@@ -1186,7 +1211,7 @@ class OcrStoreActivities:
             self._engine,
             limit=input.limit,
             status_filter=input.status_filter,
-            marked_only=input.marked_only,
+            mark_scope=input.mark_scope,
         )
 
     @activity.defn

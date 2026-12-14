@@ -53,6 +53,23 @@ class OcrJobDerivedStatus(StrEnum):
     """The stored OCR status is an unrecognized (legacy) value."""
 
 
+class OcrMarkScope(StrEnum):
+    """Which rows ``ocr list`` keeps by removal mark.
+
+    A row counts as marked when its document — or, for a chunk row, its parent
+    document — is marked for removal (see ``ocr.activities.in_mark_scope``).
+    """
+
+    UNMARKED = "unmarked"
+    """Leave out marked rows (the plain ``ocr list`` default)."""
+
+    MARKED = "marked"
+    """Keep only marked rows (``ocr list marked``)."""
+
+    ALL = "all"
+    """Apply no mark filter (``ocr list all``)."""
+
+
 class OcrSubmitInput(BaseModel):
     """Input to the OcrSubmitWorkflow."""
 
@@ -414,8 +431,12 @@ class OcrJobEntry(BaseModel):
     when none does — a document OCR'd before the retention change has no row to
     find. For a chunk row (``<doc>__chunk_N``) they describe the *parent*
     document's upload, which is the only source that still exists.
+
+    ``request_id`` is required: every listed row is an ``ocr_job_status`` row,
+    whose primary key it is, so an entry without one is unrepresentable.
     """
 
+    request_id: str
     file_path: str
     document_id: str = ""
     status: OcrJobDerivedStatus = OcrJobDerivedStatus.UNKNOWN
@@ -435,11 +456,13 @@ class OcrListJobsInput(BaseModel):
             "Filter by derived aggregate status (processing, succeeded, errored, unknown)."
         ),
     )
-    marked_only: bool = Field(
-        default=False,
+    mark_scope: OcrMarkScope = Field(
+        default=OcrMarkScope.UNMARKED,
         description=(
-            "Keep only rows whose document (or, for a chunk, its parent document) "
-            "is marked for removal. Composes with status_filter; limit applies last."
+            "Which rows to keep by removal mark: unmarked (the default) leaves out "
+            "rows whose document (or, for a chunk, its parent document) is marked "
+            "for removal; marked keeps only those rows; all applies no mark filter. "
+            "Composes with status_filter; limit applies last."
         ),
     )
 

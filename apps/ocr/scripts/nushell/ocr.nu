@@ -148,6 +148,7 @@ export def submit [
 }
 
 # List OCR job submissions as a table.
+# Documents marked for removal are left out (the workflow's default mark scope).
 # Compose with where, sort-by, first for further filtering.
 @example "export every succeeded job" { ocr list | where status == "succeeded" | get document_id | each {|id| ocr export $id } }
 @example "find signed documents, newest first" { ocr list | where file_path =~ "signed" | sort-by file_path }

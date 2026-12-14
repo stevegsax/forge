@@ -184,7 +184,7 @@ their own.
 - [x] Tests authored from the requirements by a different model than the code's
       author, with each behavior change reverted once to confirm the test goes
       red
-- [ ] The change request is committed and submitted to sax-datastores, applied
+- [x] The change request is committed and submitted to sax-datastores, applied
       by the operator, and only then does the code deploy
 
 Added by the 2026-09-13 amendment:
@@ -280,7 +280,7 @@ Added by the second 2026-09-13 amendment:
 - [x] Gates: ocr pytest (default and `-m postgres`), ruff, mypy, lint-sql,
       lint-imports
 - [x] Change request generated and prose filled
-- [ ] Owner: commit, submit the issue, wait for apply, deploy
+- [x] Owner: commit, submit the issue, wait for apply, deploy — done 2026-09-14: `f78a59b` committed, #28 filed and closed (applied), `7e8b143` deployed
 
 Added by the 2026-09-13 amendment:
 
@@ -568,3 +568,36 @@ that the model change had broken (`TestEcho`), reporting it instead; a second
 dispatch fixed exactly that line. The `postgres`-marked migration test was
 **not** re-run for this amendment — it was green in the base change set, and
 this amendment touches no schema, no migration, and no store query.
+
+### 2026-09-14 — Change request 0002 submitted
+
+Committed as `f78a59b` (the commit is the request) and submitted as
+sax-datastores issue #28:
+<https://github.com/stevegsax/sax-datastores/issues/28>. The request's
+production row-count figure was left "owner to fill" and the directory
+cannot be edited after commit, so the issue states the gap and the
+size-independence argument instead; the operator can derive the figure at
+intake. Now blocked on operator intake → review → apply; the code
+(`f78a59b`, and `7e8b143` behind it) deploys only after the apply.
+
+Operator intake on #28 (2026-09-14) asked for two things: the measured
+`ocr_file_content_blobs` row count/size on `forge_prod` (operator-side —
+the forge session cannot reach that database; figures to land on the
+issue), and a named check for the ahead-is-allowed claim (answered on the
+issue: `sax_platform.db.verify.classify` → `Ahead`, `verify_schema_version`
+warns and returns; `test_db_verify.py::test_ahead_is_allowed_and_warns`
+plus two classifier tests, 3 passed at `7e8b143`).
+
+Operator measured `ocr_file_content_blobs` on `forge_prod`: 0 rows / 32 kB
+(#28, 2026-09-14); tier 1 stands on measurement. The operator's
+qualification — `forge_dev` holds 3,799 rows — is explained on the issue:
+the dev lane has run this change's retaining code since its 09:29 UTC
+restart, and 3,798 `Reading and storing file` lines / 3,802 submit runs
+today account for the rows. Intake proceeding.
+
+Applied to `forge_prod` 2026-09-14 (#28 closed; sax-datastores record
+`schema-changes/forge/0002.yaml`, approved `461aa3b`, applied `6f5508d`,
+pinning forge `7e8b143`). Deployed the same day: `make prod-deploy
+REF=7e8b143`, 0 in-flight workflows at the pre-deploy check; ocr worker
+logged `OCR schema verified at 004`, forge workers `Schema verified at 004`;
+pollers `prod-<role>@7e8b143`, no `-dirty`.

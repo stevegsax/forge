@@ -458,3 +458,15 @@ Not verified in this close-out: end-to-end completion of any submit workflow
 (needs the Mistral batch round trip), and the production lane, which still
 runs `12c0efd` with the old declarations and is unaffected until the next
 `make prod-deploy`.
+
+### 2026-09-14 — Production deploy
+
+Committed as `7e8b143` (on top of `f78a59b`, the retain-source-blob
+change-set it shares two files with; the split was verified by rebuilding
+the sibling-only tree in a worktree — ocr 306 passed, ruff and mypy clean —
+and the first commit is byte-identical to it). Deployed to production the
+same day after sax-datastores applied request 0002 (`make prod-deploy
+REF=7e8b143`, 0 in-flight workflows, all three pollers at `@7e8b143`, ocr
+schema verified at 004, no warnings in the startup logs). Status stays IN
+PROGRESS pending the PROCESS.md close-out (CHANGELOG row, handoff sweep,
+CLAUDE.md Test Patterns correction).

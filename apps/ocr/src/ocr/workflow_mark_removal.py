@@ -7,8 +7,9 @@ Both are composable as child workflows and operate on one document
 per invocation. The mark is a flag only: nothing deletes a marked
 document (the planned cleanup workflow was withdrawn by owner ruling,
 2026-12-03 — development-plans/tasks/ocr-marked-document-cleanup.md).
-Its effects are the ``ocr list marked`` filter and that a marked result
-no longer counts as a duplicate at submit.
+Its effects are on listing — a marked document is left out of plain
+``ocr list`` and shown under ``ocr list marked`` / ``ocr list all`` — and
+at submit, where a marked result no longer counts as a duplicate.
 """
 
 from __future__ import annotations

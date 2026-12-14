@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
+from pydantic import ValidationError
 from sax_platform.contracts.models import BatchJobStatus
 from sax_platform.ocr import BatchPollStatus, BatchResultEntry, ExtractedImage
 from sax_platform.testing import FakeMistralOcr
@@ -35,6 +36,7 @@ from ocr.activities import (
     execute_reassemble_ocr_chunks,
     execute_split_file_into_chunks,
     execute_store_ocr_result,
+    in_mark_scope,
     is_marked_for_removal,
     parse_ocr_pages,
     resolve_source_blob,
@@ -49,8 +51,10 @@ from ocr.models import (
     OcrExportInput,
     OcrFetchStoreInput,
     OcrJobDerivedStatus,
+    OcrJobEntry,
     OcrListJobsInput,
     OcrMarkResult,
+    OcrMarkScope,
     OcrProcessingStatus,
     OcrReadStoreInput,
     OcrReassembleInput,
@@ -1644,7 +1648,182 @@ class TestListOcrJobsSourceFields:
 
 
 # ---------------------------------------------------------------------------
-# execute_list_ocr_jobs (marked-only listing — ``ocr list marked``)
+# OcrJobEntry.request_id / execute_list_ocr_jobs (request id)
+# ---------------------------------------------------------------------------
+
+
+class TestOcrJobEntryRequestId:
+    """``OcrJobEntry.request_id`` is a required string with no default (R1)."""
+
+    def test_construction_without_request_id_is_rejected(self) -> None:
+        with pytest.raises(ValidationError) as excinfo:
+            OcrJobEntry(file_path="/a.pdf")  # type: ignore[call-arg]
+
+        errors = excinfo.value.errors()
+        assert [(error["loc"], error["type"]) for error in errors] == [(("request_id",), "missing")]
+
+    def test_fully_populated_entry_without_request_id_is_rejected(self) -> None:
+        # Every other field supplied: request_id alone is what is missing.
+        with pytest.raises(ValidationError) as excinfo:
+            OcrJobEntry.model_validate(
+                {
+                    "file_path": "/a.pdf",
+                    "document_id": "doc-1",
+                    "status": "succeeded",
+                    "chunk_count": 1,
+                    "created_at": "2026-09-13T10:00:00+00:00",
+                    "source_content_id": "src-1",
+                    "source_s3_key": "ocr/src-1",
+                }
+            )
+
+        errors = excinfo.value.errors()
+        assert [(error["loc"], error["type"]) for error in errors] == [(("request_id",), "missing")]
+
+    def test_none_is_not_a_request_id(self) -> None:
+        with pytest.raises(ValidationError) as excinfo:
+            OcrJobEntry.model_validate({"file_path": "/a.pdf", "request_id": None})
+
+        assert [error["loc"] for error in excinfo.value.errors()] == [("request_id",)]
+
+    def test_request_id_is_carried_and_round_trips_through_json(self) -> None:
+        # The entry crosses the Temporal boundary as JSON inside the workflow result.
+        entry = OcrJobEntry(file_path="/a.pdf", request_id="req-1")
+
+        restored = OcrJobEntry.model_validate_json(entry.model_dump_json())
+
+        assert entry.request_id == "req-1"
+        assert restored.request_id == "req-1"
+        assert json.loads(entry.model_dump_json())["request_id"] == "req-1"
+
+
+class TestListOcrJobsRequestId:
+    """Each listed job carries the ``request_id`` of its own ``ocr_job_status``
+    row (R1)."""
+
+    def test_each_job_carries_its_own_rows_request_id(self, store_engine) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        # Request ids share nothing with the document ids, so neither a value
+        # derived from document_id nor a transposed pairing can pass.
+        upsert_ocr_job_status(
+            engine,
+            request_id="req-7f3a",
+            document_id="d-first",
+            file_path="/first.pdf",
+            status="stored",
+        )
+        upsert_ocr_job_status(
+            engine,
+            request_id="req-02c9",
+            document_id="d-second",
+            file_path="/second.pdf",
+            status="submitted",
+        )
+
+        result = execute_list_ocr_jobs(engine)
+
+        assert {job.document_id: job.request_id for job in result.jobs} == {
+            "d-first": "req-7f3a",
+            "d-second": "req-02c9",
+        }
+
+    def test_chunk_job_carries_its_own_request_id_not_a_siblings(self, store_engine) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        for index in (0, 1):
+            upsert_ocr_job_status(
+                engine,
+                request_id=f"req-chunk-{index}",
+                document_id=f"d-parent__chunk_{index}",
+                file_path="/parent.pdf",
+                status="stored",
+            )
+
+        result = execute_list_ocr_jobs(engine)
+
+        assert {job.document_id: job.request_id for job in result.jobs} == {
+            "d-parent__chunk_0": "req-chunk-0",
+            "d-parent__chunk_1": "req-chunk-1",
+        }
+
+    def test_request_id_survives_status_filter_and_limit(self, store_engine) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        upsert_ocr_job_status(
+            engine, request_id="req-ok", document_id="d-ok", file_path="/ok.pdf", status="stored"
+        )
+        upsert_ocr_job_status(
+            engine, request_id="req-bad", document_id="d-bad", file_path="/bad.pdf", status="failed"
+        )
+
+        result = execute_list_ocr_jobs(engine, limit=1, status_filter="errored")
+
+        assert [(job.document_id, job.request_id) for job in result.jobs] == [("d-bad", "req-bad")]
+
+    @pytest.mark.parametrize(
+        ("scope", "expected"),
+        [
+            (OcrMarkScope.UNMARKED, {"rdoc-plain": "r-rdoc-plain"}),
+            (OcrMarkScope.MARKED, {"rdoc-marked": "r-rdoc-marked"}),
+            (
+                OcrMarkScope.ALL,
+                {"rdoc-plain": "r-rdoc-plain", "rdoc-marked": "r-rdoc-marked"},
+            ),
+        ],
+    )
+    def test_request_id_is_populated_in_every_mark_scope(
+        self, store_engine, scope: OcrMarkScope, expected: dict[str, str]
+    ) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        # The shared seeding helper writes each row's request id as "r-<document id>".
+        _seed_listed_document(engine, "rdoc-plain")
+        _seed_listed_document(engine, "rdoc-marked", marked=True)
+
+        result = execute_list_ocr_jobs(engine, mark_scope=scope)
+
+        assert {job.document_id: job.request_id for job in result.jobs} == expected
+
+    def test_activity_wrapper_returns_request_ids(self, store_activities, store_engine) -> None:
+        """The ``list_ocr_jobs`` activity (a plain bound method, per the
+        convention in ``TestActivityWrappers``) returns what the workflow sees."""
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        bj_metadata.create_all(store_engine)
+        upsert_ocr_job_status(
+            store_engine,
+            request_id="req-wrapped-a",
+            document_id="d-wrapped-a",
+            file_path="/wa.pdf",
+            status="stored",
+        )
+        upsert_ocr_job_status(
+            store_engine,
+            request_id="req-wrapped-b",
+            document_id="d-wrapped-b",
+            file_path="/wb.pdf",
+            status="submitted",
+        )
+
+        result = store_activities.list_ocr_jobs(OcrListJobsInput())
+
+        assert {job.document_id: job.request_id for job in result.jobs} == {
+            "d-wrapped-a": "req-wrapped-a",
+            "d-wrapped-b": "req-wrapped-b",
+        }
+
+
+# ---------------------------------------------------------------------------
+# execute_list_ocr_jobs (mark scope — ``ocr list [marked|all]``)
 # ---------------------------------------------------------------------------
 
 
@@ -1684,17 +1863,128 @@ def _seed_listed_document(
         assert mark_ocr_for_removal(engine, document_id) is True
 
 
-class TestOcrListJobsInputMarkedOnly:
-    """``OcrListJobsInput.marked_only`` (R1)."""
+def _seed_marked_parent_with_chunks(engine, parent_id: str, chunk_count: int) -> list[str]:
+    """Seed a marked parent RESULT row (no job row of its own) and ``chunk_count``
+    chunk job rows keyed ``<parent>__chunk_N``; return the chunk ids."""
+    save_ocr_result(
+        engine,
+        document_id=parent_id,
+        file_path=f"/{parent_id}.pdf",
+        text="t",
+        model_name="m",
+        input_tokens=0,
+        output_tokens=0,
+        batch_id="b",
+        workflow_id="wf",
+    )
+    assert mark_ocr_for_removal(engine, parent_id) is True
+    chunk_ids = [f"{parent_id}__chunk_{n}" for n in range(chunk_count)]
+    for chunk_id in chunk_ids:
+        _seed_listed_document(engine, chunk_id, with_result=False)
+    return chunk_ids
 
-    def test_defaults_to_false(self) -> None:
-        assert OcrListJobsInput().marked_only is False
 
-    def test_explicit_true_round_trips(self) -> None:
-        wf_input = OcrListJobsInput(limit=5, status_filter="succeeded", marked_only=True)
+def _seed_timed_documents(engine, rows: list[tuple[str, bool]]) -> None:
+    """Seed stored job rows oldest -> newest (one minute apart, in list order),
+    each with a result row, marking those whose flag is true.
 
-        assert wf_input.marked_only is True
-        assert OcrListJobsInput.model_validate(wf_input.model_dump()).marked_only is True
+    The job rows are inserted directly so ``created_at`` — the listing's sort
+    key — is controlled by the test.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from ocr.store import OcrJobStatus
+
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    with engine.begin() as conn:
+        for i, (doc_id, _marked) in enumerate(rows):
+            created_at = base + timedelta(minutes=i)
+            conn.execute(
+                sa.insert(OcrJobStatus.__table__).values(
+                    request_id=f"r-{i}",
+                    document_id=doc_id,
+                    file_path=f"/{doc_id}.pdf",
+                    status="stored",
+                    created_at=created_at,
+                    updated_at=created_at,
+                )
+            )
+    for doc_id, marked in rows:
+        save_ocr_result(
+            engine,
+            document_id=doc_id,
+            file_path=f"/{doc_id}.pdf",
+            text="t",
+            model_name="m",
+            input_tokens=0,
+            output_tokens=0,
+            batch_id="b",
+            workflow_id="wf",
+        )
+        if marked:
+            assert mark_ocr_for_removal(engine, doc_id) is True
+
+
+def _listed_ids(result) -> set[str]:
+    return {job.document_id for job in result.jobs}
+
+
+class TestOcrMarkScope:
+    """``OcrMarkScope`` is a closed three-member string enum (R1)."""
+
+    def test_has_exactly_three_members(self) -> None:
+        assert set(OcrMarkScope) == {
+            OcrMarkScope.UNMARKED,
+            OcrMarkScope.MARKED,
+            OcrMarkScope.ALL,
+        }
+        assert len(OcrMarkScope) == 3
+
+    @pytest.mark.parametrize(
+        ("member_name", "value"),
+        [("UNMARKED", "unmarked"), ("MARKED", "marked"), ("ALL", "all")],
+    )
+    def test_member_values(self, member_name: str, value: str) -> None:
+        member = OcrMarkScope[member_name]
+
+        assert member.value == value
+        assert OcrMarkScope(value) is member
+        # A string enum: the member compares equal to its value.
+        assert isinstance(member, str)
+        assert member == value
+
+
+class TestOcrListJobsInputMarkScope:
+    """``OcrListJobsInput.mark_scope`` replaces the deleted bool (R1)."""
+
+    def test_defaults_to_unmarked(self) -> None:
+        assert OcrListJobsInput().mark_scope is OcrMarkScope.UNMARKED
+
+    def test_bool_field_is_gone(self) -> None:
+        assert "marked_only" not in OcrListJobsInput.model_fields
+        assert "mark_scope" in OcrListJobsInput.model_fields
+
+    @pytest.mark.parametrize("scope", list(OcrMarkScope))
+    def test_scope_round_trips_through_json(self, scope: OcrMarkScope) -> None:
+        wf_input = OcrListJobsInput(limit=5, status_filter="succeeded", mark_scope=scope)
+
+        restored = OcrListJobsInput.model_validate_json(wf_input.model_dump_json())
+
+        assert wf_input.mark_scope is scope
+        assert restored.mark_scope is scope
+        assert restored.limit == 5
+        assert restored.status_filter == "succeeded"
+
+    @pytest.mark.parametrize("scope", list(OcrMarkScope))
+    def test_scope_serializes_as_its_string_value(self, scope: OcrMarkScope) -> None:
+        dumped = json.loads(OcrListJobsInput(mark_scope=scope).model_dump_json())
+
+        assert dumped["mark_scope"] == scope.value
+
+    def test_default_round_trips_as_unmarked(self) -> None:
+        restored = OcrListJobsInput.model_validate_json(OcrListJobsInput().model_dump_json())
+
+        assert restored.mark_scope is OcrMarkScope.UNMARKED
 
 
 class TestIsMarkedForRemoval:
@@ -1736,10 +2026,89 @@ class TestIsMarkedForRemoval:
         assert is_marked_for_removal(document_id, marked_ids) is expected
 
 
-class TestListOcrJobsMarkedOnly:
-    """``execute_list_ocr_jobs(..., marked_only=...)`` (R4)."""
+# (document_id, marked_ids, counts_as_marked) — the R2 definition of "counts as
+# marked", stated here from the requirement rather than computed by the code
+# under test.
+_MARK_SCOPE_CASES = [
+    # The id itself is marked.
+    ("doc", frozenset({"doc"}), True),
+    ("doc", frozenset({"other", "doc"}), True),
+    # A chunk id whose parent is marked.
+    ("doc__chunk_0", frozenset({"doc"}), True),
+    ("doc__chunk_12", frozenset({"doc"}), True),
+    # A chunk id that is itself in the set.
+    ("doc__chunk_1", frozenset({"doc__chunk_1"}), True),
+    # Nothing marked.
+    ("doc", frozenset(), False),
+    ("doc__chunk_0", frozenset(), False),
+    # Another document is marked.
+    ("doc", frozenset({"other"}), False),
+    ("doc__chunk_0", frozenset({"other"}), False),
+    # A mere prefix is not a parent.
+    ("doc2", frozenset({"doc"}), False),
+    ("doc2__chunk_0", frozenset({"doc"}), False),
+    # Chunk -> parent only: a marked chunk marks neither parent nor sibling.
+    ("doc", frozenset({"doc__chunk_0"}), False),
+    ("doc__chunk_1", frozenset({"doc__chunk_0"}), False),
+    # An empty id is never marked, even when "" is in the set.
+    ("", frozenset(), False),
+    ("", frozenset({""}), False),
+    ("", frozenset({"", "doc"}), False),
+]
 
-    def test_default_lists_marked_and_unmarked(self, store_engine) -> None:
+
+class TestInMarkScope:
+    """The pure scope decision ``in_mark_scope(document_id, marked_ids, scope)`` (R2)."""
+
+    @pytest.mark.parametrize(("document_id", "marked_ids", "counts_as_marked"), _MARK_SCOPE_CASES)
+    def test_all_scope_always_keeps(
+        self, document_id: str, marked_ids: frozenset[str], counts_as_marked: bool
+    ) -> None:
+        assert in_mark_scope(document_id, marked_ids, OcrMarkScope.ALL) is True
+
+    @pytest.mark.parametrize(("document_id", "marked_ids", "counts_as_marked"), _MARK_SCOPE_CASES)
+    def test_marked_scope_keeps_exactly_the_marked(
+        self, document_id: str, marked_ids: frozenset[str], counts_as_marked: bool
+    ) -> None:
+        assert in_mark_scope(document_id, marked_ids, OcrMarkScope.MARKED) is counts_as_marked
+
+    @pytest.mark.parametrize(("document_id", "marked_ids", "counts_as_marked"), _MARK_SCOPE_CASES)
+    def test_unmarked_scope_keeps_exactly_the_unmarked(
+        self, document_id: str, marked_ids: frozenset[str], counts_as_marked: bool
+    ) -> None:
+        assert in_mark_scope(document_id, marked_ids, OcrMarkScope.UNMARKED) is (
+            not counts_as_marked
+        )
+
+    @pytest.mark.parametrize(("document_id", "marked_ids", "counts_as_marked"), _MARK_SCOPE_CASES)
+    def test_marked_and_unmarked_are_complementary(
+        self, document_id: str, marked_ids: frozenset[str], counts_as_marked: bool
+    ) -> None:
+        in_marked = in_mark_scope(document_id, marked_ids, OcrMarkScope.MARKED)
+        in_unmarked = in_mark_scope(document_id, marked_ids, OcrMarkScope.UNMARKED)
+
+        assert isinstance(in_marked, bool)
+        assert isinstance(in_unmarked, bool)
+        assert in_marked is not in_unmarked
+
+    def test_empty_id_is_unmarked_scope_never_marked_scope(self) -> None:
+        marked_ids = frozenset({"", "doc"})
+
+        assert in_mark_scope("", marked_ids, OcrMarkScope.UNMARKED) is True
+        assert in_mark_scope("", marked_ids, OcrMarkScope.MARKED) is False
+        assert in_mark_scope("", marked_ids, OcrMarkScope.ALL) is True
+
+    def test_accepts_a_plain_set_of_marked_ids(self) -> None:
+        assert in_mark_scope("doc", {"doc"}, OcrMarkScope.MARKED) is True
+        assert in_mark_scope("doc", {"doc"}, OcrMarkScope.UNMARKED) is False
+
+
+class TestListOcrJobsMarkScope:
+    """``execute_list_ocr_jobs(..., mark_scope=...)`` (R3)."""
+
+    # -- UNMARKED (the default) ---------------------------------------------
+
+    def test_default_leaves_marked_rows_out(self, store_engine) -> None:
         from sax_platform.contracts.batch_jobs import metadata as bj_metadata
 
         engine = store_engine
@@ -1749,23 +2118,165 @@ class TestListOcrJobsMarkedOnly:
 
         result = execute_list_ocr_jobs(engine)
 
-        assert {j.document_id for j in result.jobs} == {"d-marked", "d-plain"}
-        assert result.total == 2
+        assert [j.document_id for j in result.jobs] == ["d-plain"]
+        assert result.total == 1
 
-    def test_explicit_false_lists_marked_and_unmarked(self, store_engine) -> None:
+    def test_explicit_unmarked_leaves_marked_rows_out(self, store_engine) -> None:
         from sax_platform.contracts.batch_jobs import metadata as bj_metadata
 
         engine = store_engine
         bj_metadata.create_all(engine)
         _seed_listed_document(engine, "d-marked", marked=True)
-        _seed_listed_document(engine, "d-plain")
+        _seed_listed_document(engine, "d-plain-1")
+        _seed_listed_document(engine, "d-plain-2")
 
-        result = execute_list_ocr_jobs(engine, marked_only=False)
+        result = execute_list_ocr_jobs(engine, mark_scope=OcrMarkScope.UNMARKED)
 
-        assert {j.document_id for j in result.jobs} == {"d-marked", "d-plain"}
+        assert _listed_ids(result) == {"d-plain-1", "d-plain-2"}
+        assert len(result.jobs) == 2
         assert result.total == 2
 
-    def test_marked_only_returns_only_marked_rows(self, store_engine) -> None:
+    @pytest.mark.parametrize("explicit", [False, True])
+    def test_unmarked_leaves_out_chunk_job_row_of_marked_parent(
+        self, store_engine, explicit: bool
+    ) -> None:
+        """A chunked submission has job rows keyed ``<doc>__chunk_N`` but one
+        result row keyed ``<doc>``; marking the parent hides its chunk rows."""
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        _seed_marked_parent_with_chunks(engine, "d-big", 2)
+        # An unmarked chunked document and an unmarked whole document stay.
+        _seed_listed_document(engine, "d-other__chunk_0", with_result=False)
+        _seed_listed_document(engine, "d-plain")
+
+        kwargs = {"mark_scope": OcrMarkScope.UNMARKED} if explicit else {}
+        result = execute_list_ocr_jobs(engine, **kwargs)
+
+        assert _listed_ids(result) == {"d-other__chunk_0", "d-plain"}
+        assert result.total == 2
+
+    @pytest.mark.parametrize("explicit", [False, True])
+    def test_unmarked_keeps_job_rows_with_no_result_row(self, store_engine, explicit: bool) -> None:
+        """A job that is still processing, or that errored, has no ``ocr_results``
+        row to carry a mark — it is unmarked, so the plain listing shows it."""
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        _seed_listed_document(engine, "d-pending", status="submitted", with_result=False)
+        _seed_listed_document(engine, "d-failed", status="failed", with_result=False)
+        _seed_listed_document(engine, "d-marked", marked=True)
+
+        kwargs = {"mark_scope": OcrMarkScope.UNMARKED} if explicit else {}
+        result = execute_list_ocr_jobs(engine, **kwargs)
+
+        by_doc = {j.document_id: j.status for j in result.jobs}
+        assert set(by_doc) == {"d-pending", "d-failed"}
+        assert by_doc["d-pending"] == OcrJobDerivedStatus.PROCESSING
+        assert by_doc["d-failed"] == OcrJobDerivedStatus.ERRORED
+        assert result.total == 2
+
+    def test_unmarked_with_only_marked_rows_returns_zero_jobs(self, store_engine) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        _seed_listed_document(engine, "d-marked-1", marked=True)
+        _seed_listed_document(engine, "d-marked-2", marked=True)
+
+        result = execute_list_ocr_jobs(engine)
+
+        assert result.jobs == []
+        assert result.total == 0
+
+    def test_unmarked_composes_with_status_filter(self, store_engine) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        _seed_listed_document(engine, "d-marked-ok", status="stored", marked=True)
+        _seed_listed_document(engine, "d-marked-bad", status="failed", marked=True)
+        _seed_listed_document(engine, "d-plain-ok", status="stored")
+        _seed_listed_document(engine, "d-plain-bad", status="failed")
+
+        succeeded = execute_list_ocr_jobs(engine, status_filter="succeeded")
+        errored = execute_list_ocr_jobs(
+            engine, status_filter="errored", mark_scope=OcrMarkScope.UNMARKED
+        )
+
+        assert [j.document_id for j in succeeded.jobs] == ["d-plain-ok"]
+        assert succeeded.jobs[0].status == OcrJobDerivedStatus.SUCCEEDED
+        assert succeeded.total == 1
+        assert [j.document_id for j in errored.jobs] == ["d-plain-bad"]
+        assert errored.jobs[0].status == OcrJobDerivedStatus.ERRORED
+        assert errored.total == 1
+
+    def test_unmarked_status_filter_with_no_match_returns_zero_jobs(self, store_engine) -> None:
+        """Both filters apply: an unmarked row of the wrong status is excluded,
+        and so is a marked row of the right one."""
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        _seed_listed_document(engine, "d-plain-ok", status="stored")
+        _seed_listed_document(engine, "d-marked-bad", status="failed", marked=True)
+
+        result = execute_list_ocr_jobs(engine, status_filter="errored")
+
+        assert result.jobs == []
+        assert result.total == 0
+
+    @pytest.mark.parametrize("explicit", [False, True])
+    def test_limit_applied_after_unmarked_filter(self, store_engine, explicit: bool) -> None:
+        """``limit`` bounds the UNMARKED rows, not the pre-filter row scan.
+
+        The three oldest rows are unmarked and the two newest are marked. A
+        limit taken before the scope filter would keep the two newest rows
+        (both marked) and return nothing.
+        """
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        _seed_timed_documents(
+            engine,
+            [
+                ("d-plain-1", False),
+                ("d-plain-2", False),
+                ("d-plain-3", False),
+                ("d-mark-new-1", True),
+                ("d-mark-new-2", True),
+            ],
+        )
+
+        kwargs = {"mark_scope": OcrMarkScope.UNMARKED} if explicit else {}
+        result = execute_list_ocr_jobs(engine, limit=2, **kwargs)
+
+        assert len(result.jobs) == 2
+        assert result.total == 2
+        listed = _listed_ids(result)
+        assert len(listed) == 2
+        assert listed <= {"d-plain-1", "d-plain-2", "d-plain-3"}
+
+    def test_limit_at_or_above_unmarked_count_returns_all_unmarked(self, store_engine) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        _seed_listed_document(engine, "d-plain-1")
+        _seed_listed_document(engine, "d-plain-2")
+        _seed_listed_document(engine, "d-marked", marked=True)
+
+        result = execute_list_ocr_jobs(engine, limit=2)
+
+        assert _listed_ids(result) == {"d-plain-1", "d-plain-2"}
+        assert result.total == 2
+
+    # -- MARKED --------------------------------------------------------------
+
+    def test_marked_returns_only_marked_rows(self, store_engine) -> None:
         from sax_platform.contracts.batch_jobs import metadata as bj_metadata
 
         engine = store_engine
@@ -1776,41 +2287,24 @@ class TestListOcrJobsMarkedOnly:
         # A job with no result row at all (still processing) is not marked.
         _seed_listed_document(engine, "d-pending", status="submitted", with_result=False)
 
-        result = execute_list_ocr_jobs(engine, marked_only=True)
+        result = execute_list_ocr_jobs(engine, mark_scope=OcrMarkScope.MARKED)
 
-        assert {j.document_id for j in result.jobs} == {"d-marked-1", "d-marked-2"}
+        assert _listed_ids(result) == {"d-marked-1", "d-marked-2"}
         assert len(result.jobs) == 2
         assert result.total == 2
 
-    def test_marked_only_includes_chunk_job_row_of_marked_parent(self, store_engine) -> None:
-        """A chunked submission has job rows keyed ``<doc>__chunk_N`` but one
-        result row keyed ``<doc>``; marking the parent selects its chunk rows."""
+    def test_marked_includes_chunk_job_row_of_marked_parent(self, store_engine) -> None:
         from sax_platform.contracts.batch_jobs import metadata as bj_metadata
 
         engine = store_engine
         bj_metadata.create_all(engine)
-        # The marked parent: a result row only, with two chunk job rows.
-        save_ocr_result(
-            engine,
-            document_id="d-big",
-            file_path="/d-big.pdf",
-            text="t",
-            model_name="m",
-            input_tokens=0,
-            output_tokens=0,
-            batch_id="b",
-            workflow_id="wf",
-        )
-        assert mark_ocr_for_removal(engine, "d-big") is True
-        _seed_listed_document(engine, "d-big__chunk_0", with_result=False)
-        _seed_listed_document(engine, "d-big__chunk_1", with_result=False)
-        # An unmarked chunked document and an unmarked whole document.
+        chunk_ids = _seed_marked_parent_with_chunks(engine, "d-big", 2)
         _seed_listed_document(engine, "d-other__chunk_0", with_result=False)
         _seed_listed_document(engine, "d-plain")
 
-        result = execute_list_ocr_jobs(engine, marked_only=True)
+        result = execute_list_ocr_jobs(engine, mark_scope=OcrMarkScope.MARKED)
 
-        assert {j.document_id for j in result.jobs} == {"d-big__chunk_0", "d-big__chunk_1"}
+        assert _listed_ids(result) == set(chunk_ids)
         assert result.total == 2
 
     def test_marked_result_without_job_row_is_not_listed(self, store_engine) -> None:
@@ -1820,26 +2314,15 @@ class TestListOcrJobsMarkedOnly:
 
         engine = store_engine
         bj_metadata.create_all(engine)
-        save_ocr_result(
-            engine,
-            document_id="d-orphan",
-            file_path="/d-orphan.pdf",
-            text="t",
-            model_name="m",
-            input_tokens=0,
-            output_tokens=0,
-            batch_id="b",
-            workflow_id="wf",
-        )
-        assert mark_ocr_for_removal(engine, "d-orphan") is True
+        _seed_marked_parent_with_chunks(engine, "d-orphan", 0)
         _seed_listed_document(engine, "d-plain")
 
-        result = execute_list_ocr_jobs(engine, marked_only=True)
+        result = execute_list_ocr_jobs(engine, mark_scope=OcrMarkScope.MARKED)
 
         assert result.jobs == []
         assert result.total == 0
 
-    def test_marked_only_composes_with_status_filter(self, store_engine) -> None:
+    def test_marked_composes_with_status_filter(self, store_engine) -> None:
         from sax_platform.contracts.batch_jobs import metadata as bj_metadata
 
         engine = store_engine
@@ -1849,8 +2332,12 @@ class TestListOcrJobsMarkedOnly:
         _seed_listed_document(engine, "d-plain-ok", status="stored")
         _seed_listed_document(engine, "d-plain-bad", status="failed")
 
-        succeeded = execute_list_ocr_jobs(engine, status_filter="succeeded", marked_only=True)
-        errored = execute_list_ocr_jobs(engine, status_filter="errored", marked_only=True)
+        succeeded = execute_list_ocr_jobs(
+            engine, status_filter="succeeded", mark_scope=OcrMarkScope.MARKED
+        )
+        errored = execute_list_ocr_jobs(
+            engine, status_filter="errored", mark_scope=OcrMarkScope.MARKED
+        )
 
         assert [j.document_id for j in succeeded.jobs] == ["d-marked-ok"]
         assert succeeded.jobs[0].status == OcrJobDerivedStatus.SUCCEEDED
@@ -1859,7 +2346,7 @@ class TestListOcrJobsMarkedOnly:
         assert errored.jobs[0].status == OcrJobDerivedStatus.ERRORED
         assert errored.total == 1
 
-    def test_status_filter_with_no_marked_match_returns_zero_jobs(self, store_engine) -> None:
+    def test_marked_status_filter_with_no_match_returns_zero_jobs(self, store_engine) -> None:
         """Both filters apply: a marked row of the wrong status is excluded, and
         so is an unmarked row of the right one."""
         from sax_platform.contracts.batch_jobs import metadata as bj_metadata
@@ -1869,7 +2356,9 @@ class TestListOcrJobsMarkedOnly:
         _seed_listed_document(engine, "d-marked-ok", status="stored", marked=True)
         _seed_listed_document(engine, "d-plain-bad", status="failed")
 
-        result = execute_list_ocr_jobs(engine, status_filter="errored", marked_only=True)
+        result = execute_list_ocr_jobs(
+            engine, status_filter="errored", mark_scope=OcrMarkScope.MARKED
+        )
 
         assert result.jobs == []
         assert result.total == 0
@@ -1878,58 +2367,29 @@ class TestListOcrJobsMarkedOnly:
         """``limit`` bounds the MARKED rows, not the pre-filter row scan.
 
         The three oldest rows are marked and the two newest are not. A limit
-        taken before the marked filter would keep the two newest rows (both
+        taken before the scope filter would keep the two newest rows (both
         unmarked) and return nothing.
         """
-        from datetime import UTC, datetime, timedelta
-
         from sax_platform.contracts.batch_jobs import metadata as bj_metadata
-
-        from ocr.store import OcrJobStatus
 
         engine = store_engine
         bj_metadata.create_all(engine)
-        base = datetime(2026, 1, 1, tzinfo=UTC)
-        # Oldest -> newest: three marked, then two unmarked (most recent).
-        rows = [
-            ("d-mark-1", True, base),
-            ("d-mark-2", True, base + timedelta(minutes=1)),
-            ("d-mark-3", True, base + timedelta(minutes=2)),
-            ("d-new-1", False, base + timedelta(minutes=3)),
-            ("d-new-2", False, base + timedelta(minutes=4)),
-        ]
-        with engine.begin() as conn:
-            for i, (doc_id, _marked, created_at) in enumerate(rows):
-                conn.execute(
-                    sa.insert(OcrJobStatus.__table__).values(
-                        request_id=f"r-{i}",
-                        document_id=doc_id,
-                        file_path=f"/{doc_id}.pdf",
-                        status="stored",
-                        created_at=created_at,
-                        updated_at=created_at,
-                    )
-                )
-        for doc_id, marked, _created_at in rows:
-            save_ocr_result(
-                engine,
-                document_id=doc_id,
-                file_path=f"/{doc_id}.pdf",
-                text="t",
-                model_name="m",
-                input_tokens=0,
-                output_tokens=0,
-                batch_id="b",
-                workflow_id="wf",
-            )
-            if marked:
-                assert mark_ocr_for_removal(engine, doc_id) is True
+        _seed_timed_documents(
+            engine,
+            [
+                ("d-mark-1", True),
+                ("d-mark-2", True),
+                ("d-mark-3", True),
+                ("d-new-1", False),
+                ("d-new-2", False),
+            ],
+        )
 
-        result = execute_list_ocr_jobs(engine, limit=2, marked_only=True)
+        result = execute_list_ocr_jobs(engine, limit=2, mark_scope=OcrMarkScope.MARKED)
 
         assert len(result.jobs) == 2
         assert result.total == 2
-        listed = {job.document_id for job in result.jobs}
+        listed = _listed_ids(result)
         assert len(listed) == 2
         assert listed <= {"d-mark-1", "d-mark-2", "d-mark-3"}
 
@@ -1942,12 +2402,12 @@ class TestListOcrJobsMarkedOnly:
         _seed_listed_document(engine, "d-marked-2", marked=True)
         _seed_listed_document(engine, "d-plain")
 
-        result = execute_list_ocr_jobs(engine, limit=2, marked_only=True)
+        result = execute_list_ocr_jobs(engine, limit=2, mark_scope=OcrMarkScope.MARKED)
 
-        assert {j.document_id for j in result.jobs} == {"d-marked-1", "d-marked-2"}
+        assert _listed_ids(result) == {"d-marked-1", "d-marked-2"}
         assert result.total == 2
 
-    def test_no_marked_rows_returns_zero_jobs(self, store_engine) -> None:
+    def test_marked_with_no_marked_rows_returns_zero_jobs(self, store_engine) -> None:
         from sax_platform.contracts.batch_jobs import metadata as bj_metadata
 
         engine = store_engine
@@ -1955,49 +2415,223 @@ class TestListOcrJobsMarkedOnly:
         _seed_listed_document(engine, "d-plain-1")
         _seed_listed_document(engine, "d-plain-2")
 
-        result = execute_list_ocr_jobs(engine, marked_only=True)
+        result = execute_list_ocr_jobs(engine, mark_scope=OcrMarkScope.MARKED)
 
         assert result.jobs == []
         assert result.total == 0
 
-    def test_empty_store_returns_zero_jobs(self, store_engine) -> None:
+    # -- ALL -----------------------------------------------------------------
+
+    def test_all_lists_marked_and_unmarked(self, store_engine) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        _seed_listed_document(engine, "d-marked", marked=True)
+        _seed_listed_document(engine, "d-plain")
+        _seed_listed_document(engine, "d-pending", status="submitted", with_result=False)
+        chunk_ids = _seed_marked_parent_with_chunks(engine, "d-big", 1)
+
+        result = execute_list_ocr_jobs(engine, mark_scope=OcrMarkScope.ALL)
+
+        assert _listed_ids(result) == {"d-marked", "d-plain", "d-pending", *chunk_ids}
+        assert len(result.jobs) == 4
+        assert result.total == 4
+
+    def test_all_composes_with_status_filter(self, store_engine) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        _seed_listed_document(engine, "d-marked-ok", status="stored", marked=True)
+        _seed_listed_document(engine, "d-marked-bad", status="failed", marked=True)
+        _seed_listed_document(engine, "d-plain-ok", status="stored")
+        _seed_listed_document(engine, "d-plain-bad", status="failed")
+
+        succeeded = execute_list_ocr_jobs(
+            engine, status_filter="succeeded", mark_scope=OcrMarkScope.ALL
+        )
+        errored = execute_list_ocr_jobs(
+            engine, status_filter="errored", mark_scope=OcrMarkScope.ALL
+        )
+
+        assert _listed_ids(succeeded) == {"d-marked-ok", "d-plain-ok"}
+        assert all(j.status == OcrJobDerivedStatus.SUCCEEDED for j in succeeded.jobs)
+        assert succeeded.total == 2
+        assert _listed_ids(errored) == {"d-marked-bad", "d-plain-bad"}
+        assert all(j.status == OcrJobDerivedStatus.ERRORED for j in errored.jobs)
+        assert errored.total == 2
+
+    def test_all_limit_bounds_the_whole_listing(self, store_engine) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        _seed_timed_documents(
+            engine,
+            [("d-1", True), ("d-2", False), ("d-3", True), ("d-4", False)],
+        )
+
+        result = execute_list_ocr_jobs(engine, limit=3, mark_scope=OcrMarkScope.ALL)
+
+        assert len(result.jobs) == 3
+        assert result.total == 3
+        assert len(_listed_ids(result)) == 3
+        assert _listed_ids(result) <= {"d-1", "d-2", "d-3", "d-4"}
+
+    # -- every scope ---------------------------------------------------------
+
+    @pytest.mark.parametrize("scope", list(OcrMarkScope))
+    def test_empty_store_returns_zero_jobs(self, store_engine, scope: OcrMarkScope) -> None:
         from sax_platform.contracts.batch_jobs import metadata as bj_metadata
 
         engine = store_engine
         bj_metadata.create_all(engine)
 
-        result = execute_list_ocr_jobs(engine, marked_only=True)
+        result = execute_list_ocr_jobs(engine, mark_scope=scope)
 
         assert result.jobs == []
         assert result.total == 0
 
-    def test_unmarked_row_no_longer_appears(self, store_engine) -> None:
+    @pytest.mark.parametrize("scope", list(OcrMarkScope))
+    @pytest.mark.parametrize("limit", [1, 2, 50])
+    def test_total_equals_rows_returned(
+        self, store_engine, scope: OcrMarkScope, limit: int
+    ) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        _seed_listed_document(engine, "d-marked-1", marked=True)
+        _seed_listed_document(engine, "d-marked-2", marked=True)
+        _seed_listed_document(engine, "d-marked-3", marked=True)
+        _seed_listed_document(engine, "d-plain-1")
+        _seed_listed_document(engine, "d-plain-2")
+        _seed_listed_document(engine, "d-plain-3")
+
+        result = execute_list_ocr_jobs(engine, limit=limit, mark_scope=scope)
+
+        available = 6 if scope is OcrMarkScope.ALL else 3
+        assert len(result.jobs) == min(limit, available)
+        assert result.total == len(result.jobs)
+
+    def test_clearing_the_mark_moves_the_row_between_scopes(self, store_engine) -> None:
         from sax_platform.contracts.batch_jobs import metadata as bj_metadata
 
         engine = store_engine
         bj_metadata.create_all(engine)
         _seed_listed_document(engine, "d-toggle", marked=True)
         _seed_listed_document(engine, "d-stays", marked=True)
-        before = execute_list_ocr_jobs(engine, marked_only=True)
-        assert {j.document_id for j in before.jobs} == {"d-toggle", "d-stays"}
+        assert _listed_ids(execute_list_ocr_jobs(engine, mark_scope=OcrMarkScope.MARKED)) == {
+            "d-toggle",
+            "d-stays",
+        }
+        assert execute_list_ocr_jobs(engine).jobs == []
+        assert execute_list_ocr_jobs(engine, mark_scope=OcrMarkScope.UNMARKED).jobs == []
 
         assert clear_ocr_removal_mark(engine, "d-toggle") is True
 
-        after = execute_list_ocr_jobs(engine, marked_only=True)
-        assert [j.document_id for j in after.jobs] == ["d-stays"]
-        assert after.total == 1
-        # Un-marking removes it from the marked view only, not from the listing.
-        everything = execute_list_ocr_jobs(engine)
-        assert {j.document_id for j in everything.jobs} == {"d-toggle", "d-stays"}
+        marked_after = execute_list_ocr_jobs(engine, mark_scope=OcrMarkScope.MARKED)
+        assert [j.document_id for j in marked_after.jobs] == ["d-stays"]
+        assert marked_after.total == 1
+        default_after = execute_list_ocr_jobs(engine)
+        assert [j.document_id for j in default_after.jobs] == ["d-toggle"]
+        assert default_after.total == 1
+        unmarked_after = execute_list_ocr_jobs(engine, mark_scope=OcrMarkScope.UNMARKED)
+        assert [j.document_id for j in unmarked_after.jobs] == ["d-toggle"]
+        # Clearing a mark changes which scope shows the row, never whether ALL does.
+        everything = execute_list_ocr_jobs(engine, mark_scope=OcrMarkScope.ALL)
+        assert _listed_ids(everything) == {"d-toggle", "d-stays"}
+
+    @pytest.mark.parametrize("status_filter", ["", "succeeded", "errored", "processing"])
+    def test_unmarked_and_marked_partition_all(self, store_engine, status_filter: str) -> None:
+        """For a mixed store and a limit that cuts nothing, the two scopes are
+        disjoint and together are exactly the ALL listing."""
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        engine = store_engine
+        bj_metadata.create_all(engine)
+        _seed_listed_document(engine, "d-marked-ok", status="stored", marked=True)
+        _seed_listed_document(engine, "d-marked-bad", status="failed", marked=True)
+        _seed_listed_document(engine, "d-plain-ok", status="stored")
+        _seed_listed_document(engine, "d-plain-bad", status="failed")
+        _seed_listed_document(engine, "d-pending", status="submitted", with_result=False)
+        _seed_listed_document(engine, "d-failed-bare", status="failed", with_result=False)
+        _seed_marked_parent_with_chunks(engine, "d-big", 2)
+        _seed_listed_document(engine, "d-other__chunk_0", with_result=False)
+
+        unmarked = execute_list_ocr_jobs(
+            engine, limit=1000, status_filter=status_filter, mark_scope=OcrMarkScope.UNMARKED
+        )
+        marked = execute_list_ocr_jobs(
+            engine, limit=1000, status_filter=status_filter, mark_scope=OcrMarkScope.MARKED
+        )
+        everything = execute_list_ocr_jobs(
+            engine, limit=1000, status_filter=status_filter, mark_scope=OcrMarkScope.ALL
+        )
+
+        unmarked_ids = [j.document_id for j in unmarked.jobs]
+        marked_ids = [j.document_id for j in marked.jobs]
+        all_ids = [j.document_id for j in everything.jobs]
+        # No scope lists a row twice.
+        assert len(set(unmarked_ids)) == len(unmarked_ids)
+        assert len(set(marked_ids)) == len(marked_ids)
+        assert len(set(all_ids)) == len(all_ids)
+        assert set(unmarked_ids).isdisjoint(marked_ids)
+        assert set(unmarked_ids) | set(marked_ids) == set(all_ids)
+        assert unmarked.total + marked.total == everything.total
+        if status_filter == "":
+            # Guard against a vacuous partition: with no status filter every
+            # seeded job row is in ALL, and both halves are non-empty.
+            assert set(all_ids) == {
+                "d-marked-ok",
+                "d-marked-bad",
+                "d-plain-ok",
+                "d-plain-bad",
+                "d-pending",
+                "d-failed-bare",
+                "d-big__chunk_0",
+                "d-big__chunk_1",
+                "d-other__chunk_0",
+            }
+            assert set(marked_ids) == {
+                "d-marked-ok",
+                "d-marked-bad",
+                "d-big__chunk_0",
+                "d-big__chunk_1",
+            }
 
 
-class TestListOcrJobsActivityMarkedOnly:
-    """The ``list_ocr_jobs`` activity honors ``OcrListJobsInput.marked_only`` (R5).
+class TestListOcrJobsActivityMarkScope:
+    """The ``list_ocr_jobs`` activity honors ``OcrListJobsInput.mark_scope`` (R4).
 
     Called as a plain bound method, per the convention in ``TestActivityWrappers``.
     """
 
-    async def test_marked_only_true_returns_only_marked(
+    @pytest.mark.parametrize(
+        ("scope", "expected"),
+        [
+            (OcrMarkScope.UNMARKED, {"wdoc-plain"}),
+            (OcrMarkScope.MARKED, {"wdoc-marked"}),
+            (OcrMarkScope.ALL, {"wdoc-marked", "wdoc-plain"}),
+        ],
+    )
+    async def test_activity_honors_each_scope(
+        self, store_activities, store_engine, scope: OcrMarkScope, expected: set[str]
+    ) -> None:
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        bj_metadata.create_all(store_engine)
+        _seed_listed_document(store_engine, "wdoc-marked", marked=True)
+        _seed_listed_document(store_engine, "wdoc-plain")
+
+        result = store_activities.list_ocr_jobs(OcrListJobsInput(mark_scope=scope))
+
+        assert _listed_ids(result) == expected
+        assert len(result.jobs) == len(expected)
+        assert result.total == len(expected)
+
+    async def test_default_input_leaves_marked_rows_out(
         self, store_activities, store_engine
     ) -> None:
         from sax_platform.contracts.batch_jobs import metadata as bj_metadata
@@ -2006,25 +2640,21 @@ class TestListOcrJobsActivityMarkedOnly:
         _seed_listed_document(store_engine, "wdoc-marked", marked=True)
         _seed_listed_document(store_engine, "wdoc-plain")
 
-        result = store_activities.list_ocr_jobs(OcrListJobsInput(marked_only=True))
+        result = store_activities.list_ocr_jobs(OcrListJobsInput())
 
-        assert [j.document_id for j in result.jobs] == ["wdoc-marked"]
+        assert [j.document_id for j in result.jobs] == ["wdoc-plain"]
         assert result.total == 1
 
-    async def test_marked_only_default_returns_both(self, store_activities, store_engine) -> None:
-        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
-
-        bj_metadata.create_all(store_engine)
-        _seed_listed_document(store_engine, "wdoc-marked", marked=True)
-        _seed_listed_document(store_engine, "wdoc-plain")
-
-        result = store_activities.list_ocr_jobs(OcrListJobsInput(limit=10, status_filter=""))
-
-        assert {j.document_id for j in result.jobs} == {"wdoc-marked", "wdoc-plain"}
-        assert result.total == 2
-
-    async def test_marked_only_carries_limit_and_status_filter(
-        self, store_activities, store_engine
+    @pytest.mark.parametrize(
+        ("scope", "expected"),
+        [
+            (OcrMarkScope.UNMARKED, {"wdoc-plain-bad"}),
+            (OcrMarkScope.MARKED, {"wdoc-marked-bad"}),
+            (OcrMarkScope.ALL, {"wdoc-marked-bad", "wdoc-plain-bad"}),
+        ],
+    )
+    async def test_scope_carries_limit_and_status_filter(
+        self, store_activities, store_engine, scope: OcrMarkScope, expected: set[str]
     ) -> None:
         from sax_platform.contracts.batch_jobs import metadata as bj_metadata
 
@@ -2032,13 +2662,28 @@ class TestListOcrJobsActivityMarkedOnly:
         _seed_listed_document(store_engine, "wdoc-marked-ok", status="stored", marked=True)
         _seed_listed_document(store_engine, "wdoc-marked-bad", status="failed", marked=True)
         _seed_listed_document(store_engine, "wdoc-plain-ok", status="stored")
+        _seed_listed_document(store_engine, "wdoc-plain-bad", status="failed")
 
         result = store_activities.list_ocr_jobs(
-            OcrListJobsInput(limit=10, status_filter="errored", marked_only=True)
+            OcrListJobsInput(limit=10, status_filter="errored", mark_scope=scope)
         )
 
-        assert [j.document_id for j in result.jobs] == ["wdoc-marked-bad"]
-        assert result.total == 1
+        assert _listed_ids(result) == expected
+        assert result.total == len(expected)
+
+    async def test_scope_survives_the_json_wire_form(self, store_activities, store_engine) -> None:
+        """Temporal delivers the input as JSON: a scope that round-trips still
+        selects the marked rows."""
+        from sax_platform.contracts.batch_jobs import metadata as bj_metadata
+
+        bj_metadata.create_all(store_engine)
+        _seed_listed_document(store_engine, "wdoc-marked", marked=True)
+        _seed_listed_document(store_engine, "wdoc-plain")
+        wire = OcrListJobsInput(mark_scope=OcrMarkScope.MARKED).model_dump_json()
+
+        result = store_activities.list_ocr_jobs(OcrListJobsInput.model_validate_json(wire))
+
+        assert [j.document_id for j in result.jobs] == ["wdoc-marked"]
 
 
 # ---------------------------------------------------------------------------

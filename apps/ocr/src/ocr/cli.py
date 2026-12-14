@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,6 +29,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from temporalio.client import Client
+
+    from ocr.models import OcrJobEntry, OcrListJobsResult
 
 EXIT_INFRASTRUCTURE_ERROR = 2
 #: ``tracker-status`` exit code reserved for "the probe could not answer" (config
@@ -304,6 +307,99 @@ def tracker_status_lines(report: TrackerStatusReport) -> tuple[str, ...]:
         f"live_jobs_now: {report.live_jobs_now}",
         f"status: {report.status}",
     )
+
+
+#: ``ocr list`` table header, in column order. Each cell is the JSON key of the
+#: ``OcrJobEntry`` field it shows. ``chunk_count`` and ``source_s3_key`` are
+#: deliberately left to ``ocr list --json``.
+_JOB_TABLE_HEADER: tuple[str, ...] = (
+    "status",
+    "created_at",
+    "document_id",
+    "request_id",
+    "source_content_id",
+    "file_path",
+)
+
+#: Unicode general categories whose characters are deleted from table cells
+#: (ADR-0024: display content strips non-printing characters and continues):
+#: every "Other" category — Cc (C0, DEL, C1), Cf (format: zero-width, bidi marks
+#: and overrides, soft hyphen, BOM), Cs (lone surrogates), Co (private use), Cn
+#: (unassigned) — plus the line and paragraph separators Zl and Zp. Decided per
+#: character from the interpreter's ``unicodedata`` database, never a fixed list.
+#: Space separators (Zs) are kept, except the no-break spaces below.
+_NON_PRINTING_CATEGORIES: frozenset[str] = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+
+#: The no-break space characters, also deleted from table cells anywhere in the
+#: cell (owner ruling): U+00A0 NO-BREAK SPACE, U+202F NARROW NO-BREAK SPACE and
+#: U+2007 FIGURE SPACE. Every other space separator (Zs) is kept.
+_NO_BREAK_SPACES: frozenset[str] = frozenset({chr(0x00A0), chr(0x202F), chr(0x2007)})
+
+_MISSING_CELL = "-"
+_COLUMN_GAP = "  "
+
+
+def _strip_non_printing(text: str) -> str:
+    """*text* with every non-printing character and no-break space deleted.
+
+    A character is deleted when its category is in ``_NON_PRINTING_CATEGORIES``
+    or it is one of ``_NO_BREAK_SPACES``.
+    """
+    return "".join(
+        ch
+        for ch in text
+        if ch not in _NO_BREAK_SPACES and unicodedata.category(ch) not in _NON_PRINTING_CATEGORIES
+    )
+
+
+def _table_cell(value: str | None, *, trim_trailing: bool = False) -> str:
+    """One display cell: strip first, then substitute.
+
+    Non-printing characters are deleted; with *trim_trailing* (the last column)
+    trailing whitespace is trimmed too. A value empty after that (``None``,
+    ``""``, only non-printing characters, or — for the last column — only
+    whitespace) renders as ``-`` so no cell is ever blank.
+    """
+    text = _strip_non_printing(value or "")
+    if trim_trailing:
+        text = text.rstrip()
+    return text or _MISSING_CELL
+
+
+def _job_cells(job: OcrJobEntry) -> tuple[str, ...]:
+    """A job's cells in ``_JOB_TABLE_HEADER`` order."""
+    return (
+        _table_cell(job.status),
+        _table_cell(job.created_at),
+        _table_cell(job.document_id),
+        _table_cell(job.request_id),
+        _table_cell(job.source_content_id),
+        _table_cell(job.file_path, trim_trailing=True),
+    )
+
+
+def render_job_table(result: OcrListJobsResult) -> list[str]:
+    """The ``ocr list`` text table (pure): a header line, then one line per job.
+
+    Jobs keep the order the result lists them in. Each cell has every character
+    whose Unicode general category is Cc, Cf, Cs, Co, Cn, Zl or Zp deleted, and
+    the no-break spaces U+00A0, U+202F and U+2007 deleted (every other space
+    separator is kept), so no cell can break the one-line-per-job
+    property; the ``file_path`` cell additionally has trailing whitespace
+    trimmed, so no line ends in whitespace. A cell empty after that renders as
+    ``-``. Columns are left-aligned and padded to their widest cell (header
+    included, measured after stripping), separated by two spaces; the last
+    column (``file_path``) is not padded. An empty result yields the header
+    alone. ``--json`` output is not passed through here and is never stripped.
+    """
+    rows = [_JOB_TABLE_HEADER, *(_job_cells(job) for job in result.jobs)]
+    widths = [max(len(row[i]) for row in rows) for i in range(len(_JOB_TABLE_HEADER) - 1)]
+    return [
+        _COLUMN_GAP.join(
+            (*(cell.ljust(width) for cell, width in zip(row[:-1], widths, strict=True)), row[-1])
+        )
+        for row in rows
+    ]
 
 
 def format_migration_target(url: str) -> str:
@@ -607,13 +703,21 @@ def submit_cmd(
 
 
 @main.command("list")
-@click.argument("keyword", required=False, type=click.Choice(["marked"]))
+@click.argument("keyword", required=False, type=click.Choice(["marked", "all"]))
 @click.option("--limit", default=50, show_default=True, type=int)
 @click.option(
     "--status",
     "status_filter",
     default="",
     help="Filter by derived status: processing|succeeded|errored|unknown",
+)
+@click.option(
+    "--json",
+    "as_json",
+    is_flag=True,
+    default=False,
+    help="Print the full result as indented JSON (every field, plus the total) "
+    "instead of the table.",
 )
 @click.option(
     "--temporal-address",
@@ -623,19 +727,36 @@ def submit_cmd(
     "override that is not that environment's server is refused.",
 )
 def list_cmd(
-    keyword: str | None, limit: int, status_filter: str, temporal_address: str | None
+    keyword: str | None,
+    limit: int,
+    status_filter: str,
+    as_json: bool,
+    temporal_address: str | None,
 ) -> None:
     """List OCR submissions with status (ocr_job_status ⋈ batch_jobs).
 
-    Give the optional keyword ``marked`` (``ocr list marked``) to show only rows
-    whose document is marked for removal; a chunk row counts when its parent
-    document is marked. It combines with ``--status`` and ``--limit``, and
-    ``--limit`` applies after both filters.
-    """
-    from ocr.models import OcrListJobsInput
+    Prints a table: a header line, then one line per submission, with the
+    columns status, created_at, document_id, request_id, source_content_id and
+    file_path (a missing value shows as "-"). ``--json`` prints the full result
+    as JSON instead — a ``jobs`` list carrying every field, including
+    chunk_count and source_s3_key, and the ``total``.
 
+    By default, rows whose document is marked for removal are left out; a chunk
+    row counts as marked when its parent document is. Give the optional keyword
+    ``marked`` (``ocr list marked``) to show only the marked rows, or ``all``
+    (``ocr list all``) to show marked and unmarked rows together. The keyword
+    combines with ``--status`` and ``--limit``, and ``--limit`` applies after
+    both filters.
+    """
+    from ocr.models import OcrListJobsInput, OcrListJobsResult, OcrMarkScope
+
+    scope_by_keyword = {
+        None: OcrMarkScope.UNMARKED,
+        "marked": OcrMarkScope.MARKED,
+        "all": OcrMarkScope.ALL,
+    }
     wf_input = OcrListJobsInput(
-        limit=limit, status_filter=status_filter, marked_only=keyword == "marked"
+        limit=limit, status_filter=status_filter, mark_scope=scope_by_keyword[keyword]
     )
     try:
         result = asyncio.run(
@@ -647,7 +768,13 @@ def list_cmd(
                 timeout_hours=1.0,
             )
         )
-        _echo(result)
+        if as_json:
+            _echo(result)
+        else:
+            # The client decodes the untyped workflow result to a plain dict;
+            # parse it into the model the table is rendered from.
+            for line in render_job_table(OcrListJobsResult.model_validate(result)):
+                click.echo(line)
     except Exception as e:
         click.echo(f"Error: {e}", err=True)
         sys.exit(EXIT_INFRASTRUCTURE_ERROR)
@@ -703,9 +830,10 @@ def mark_cmd(document_id: str, temporal_address: str | None) -> None:
     """Flag a document as marked for removal. Nothing is deleted.
 
     The mark is a flag only: no workflow acts on it, and the document's text,
-    images and stored upload all stay. A marked document appears under
-    "ocr list marked", and re-submitting the same file runs OCR again instead
-    of matching the old result. "ocr unmark" clears the flag.
+    images and stored upload all stay. A marked document is left out of plain
+    "ocr list" and appears under "ocr list marked" (and "ocr list all"), and
+    re-submitting the same file runs OCR again instead of matching the old
+    result. "ocr unmark" clears the flag.
     """
     from ocr.models import OcrMarkInput
 

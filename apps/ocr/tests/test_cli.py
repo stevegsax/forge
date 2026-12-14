@@ -13,9 +13,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import unicodedata
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -35,6 +36,7 @@ from ocr.cli import (
     derive_tracker_status,
     format_migration_target,
     main,
+    render_job_table,
     tracker_status_lines,
 )
 from ocr.models import (
@@ -43,6 +45,7 @@ from ocr.models import (
     OcrJobEntry,
     OcrListJobsResult,
     OcrMarkResult,
+    OcrMarkScope,
 )
 
 if TYPE_CHECKING:
@@ -348,7 +351,7 @@ class TestListCommand:
         list_result = OcrListJobsResult(jobs=[], total=0)
         with patch("ocr.cli._start_and_wait") as mock_start:
             mock_start.side_effect = _async_result(list_result)
-            result = cli_runner.invoke(main, ["list"])
+            result = cli_runner.invoke(main, ["list", "--json"])
 
         assert result.exit_code == 0
         parsed = json.loads(result.output)
@@ -381,37 +384,48 @@ class TestListCommand:
         assert "Error: boom" in result.output
 
 
-class TestListMarkedCommand:
-    """``ocr list [marked]``: the optional positional keyword selects only the
-    rows marked for removal (R6)."""
+class TestListMarkScopeCommand:
+    """``ocr list [marked|all]``: the optional positional keyword selects the
+    mark scope; with no keyword the listing leaves marked rows out (R5)."""
 
-    def test_marked_keyword_sends_marked_only(self, cli_runner: CliRunner) -> None:
-        list_result = OcrListJobsResult(jobs=[], total=0)
-        with patch("ocr.cli._start_and_wait") as mock_start:
-            mock_start.side_effect = _async_result(list_result)
-            result = cli_runner.invoke(main, ["list", "marked"])
-
-        assert result.exit_code == 0
-        call_args, call_kwargs = mock_start.call_args
-        assert call_args[0] == "OcrListJobsWorkflow"
-        wf_input = call_args[1]
-        assert wf_input.marked_only is True
-        # The keyword alone leaves the other two inputs at their defaults.
-        assert wf_input.limit == 50
-        assert wf_input.status_filter == ""
-        assert call_kwargs["workflow_id"].startswith("ocr-list-")
-
-    def test_plain_list_sends_marked_only_false(self, cli_runner: CliRunner) -> None:
+    def test_plain_list_sends_unmarked_scope(self, cli_runner: CliRunner) -> None:
         list_result = OcrListJobsResult(jobs=[], total=0)
         with patch("ocr.cli._start_and_wait") as mock_start:
             mock_start.side_effect = _async_result(list_result)
             result = cli_runner.invoke(main, ["list"])
 
         assert result.exit_code == 0
-        wf_input = mock_start.call_args[0][1]
-        assert wf_input.marked_only is False
+        call_args, call_kwargs = mock_start.call_args
+        assert call_args[0] == "OcrListJobsWorkflow"
+        wf_input = call_args[1]
+        assert wf_input.mark_scope is OcrMarkScope.UNMARKED
+        assert wf_input.limit == 50
+        assert wf_input.status_filter == ""
+        assert call_kwargs["workflow_id"].startswith("ocr-list-")
 
-    def test_options_without_keyword_send_marked_only_false(self, cli_runner: CliRunner) -> None:
+    @pytest.mark.parametrize(
+        ("keyword", "scope"),
+        [("marked", OcrMarkScope.MARKED), ("all", OcrMarkScope.ALL)],
+    )
+    def test_keyword_sends_its_scope(
+        self, cli_runner: CliRunner, keyword: str, scope: OcrMarkScope
+    ) -> None:
+        list_result = OcrListJobsResult(jobs=[], total=0)
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(list_result)
+            result = cli_runner.invoke(main, ["list", keyword])
+
+        assert result.exit_code == 0
+        call_args, call_kwargs = mock_start.call_args
+        assert call_args[0] == "OcrListJobsWorkflow"
+        wf_input = call_args[1]
+        assert wf_input.mark_scope is scope
+        # The keyword alone leaves the other two inputs at their defaults.
+        assert wf_input.limit == 50
+        assert wf_input.status_filter == ""
+        assert call_kwargs["workflow_id"].startswith("ocr-list-")
+
+    def test_options_without_keyword_send_unmarked_scope(self, cli_runner: CliRunner) -> None:
         list_result = OcrListJobsResult(jobs=[], total=0)
         with patch("ocr.cli._start_and_wait") as mock_start:
             mock_start.side_effect = _async_result(list_result)
@@ -419,21 +433,27 @@ class TestListMarkedCommand:
 
         assert result.exit_code == 0
         wf_input = mock_start.call_args[0][1]
-        assert wf_input.marked_only is False
+        assert wf_input.mark_scope is OcrMarkScope.UNMARKED
         assert wf_input.limit == 5
         assert wf_input.status_filter == "succeeded"
 
-    def test_marked_composes_with_limit_and_status(self, cli_runner: CliRunner) -> None:
+    @pytest.mark.parametrize(
+        ("keyword", "scope"),
+        [("marked", OcrMarkScope.MARKED), ("all", OcrMarkScope.ALL)],
+    )
+    def test_keyword_composes_with_limit_and_status(
+        self, cli_runner: CliRunner, keyword: str, scope: OcrMarkScope
+    ) -> None:
         list_result = OcrListJobsResult(jobs=[], total=0)
         with patch("ocr.cli._start_and_wait") as mock_start:
             mock_start.side_effect = _async_result(list_result)
             result = cli_runner.invoke(
-                main, ["list", "marked", "--limit", "5", "--status", "succeeded"]
+                main, ["list", keyword, "--limit", "5", "--status", "succeeded"]
             )
 
         assert result.exit_code == 0
         wf_input = mock_start.call_args[0][1]
-        assert wf_input.marked_only is True
+        assert wf_input.mark_scope is scope
         assert wf_input.limit == 5
         assert wf_input.status_filter == "succeeded"
 
@@ -449,7 +469,7 @@ class TestListMarkedCommand:
 
 
 class TestListCommandSourceFields:
-    """The printed JSON carries each job's source fields (R4; owner directive
+    """The ``--json`` output carries each job's source fields (R4; owner directive
     2026-09-13) — present with their values, or explicit JSON ``null`` when the
     document has no retained source blob."""
 
@@ -459,6 +479,7 @@ class TestListCommandSourceFields:
                 OcrJobEntry(
                     file_path="/a.pdf",
                     document_id="doc-1",
+                    request_id="req-1",
                     status=OcrJobDerivedStatus.SUCCEEDED,
                     source_content_id="src-1",
                     source_s3_key="ocr/src-1",
@@ -468,7 +489,7 @@ class TestListCommandSourceFields:
         )
         with patch("ocr.cli._start_and_wait") as mock_start:
             mock_start.side_effect = _async_result(list_result)
-            result = cli_runner.invoke(main, ["list"])
+            result = cli_runner.invoke(main, ["list", "--json"])
 
         assert result.exit_code == 0
         parsed = json.loads(result.output)
@@ -481,6 +502,7 @@ class TestListCommandSourceFields:
                 OcrJobEntry(
                     file_path="/b.pdf",
                     document_id="doc-2",
+                    request_id="req-2",
                     status=OcrJobDerivedStatus.PROCESSING,
                 )
             ],
@@ -488,7 +510,7 @@ class TestListCommandSourceFields:
         )
         with patch("ocr.cli._start_and_wait") as mock_start:
             mock_start.side_effect = _async_result(list_result)
-            result = cli_runner.invoke(main, ["list"])
+            result = cli_runner.invoke(main, ["list", "--json"])
 
         assert result.exit_code == 0
         parsed = json.loads(result.output)
@@ -497,6 +519,838 @@ class TestListCommandSourceFields:
         assert entry["source_content_id"] is None
         assert "source_s3_key" in entry
         assert entry["source_s3_key"] is None
+
+
+# ---------------------------------------------------------------------------
+# list: the text table (default) and --json
+# ---------------------------------------------------------------------------
+
+# The table's columns, in order. ``chunk_count`` and ``source_s3_key`` are
+# deliberately absent: they appear only under ``--json``.
+_TABLE_COLUMNS: Final = (
+    "status",
+    "created_at",
+    "document_id",
+    "request_id",
+    "source_content_id",
+    "file_path",
+)
+
+# The text-valued columns a caller can put arbitrary characters into (``status``
+# is a closed enum).
+_TEXT_COLUMNS: Final = _TABLE_COLUMNS[1:]
+
+# C0 controls (tab, LF and CR among them), DEL, and C1 controls -- named by code
+# point so that no raw control byte ever sits in this file.
+_NON_PRINTING_CODE_POINTS: Final = (*range(0x00, 0x20), 0x7F, *range(0x80, 0xA0))
+_NON_PRINTING: Final = frozenset(chr(cp) for cp in _NON_PRINTING_CODE_POINTS)
+
+_LF: Final = chr(10)
+_TAB: Final = chr(9)
+
+# R7's own definition of what a table cell loses: every "Other" general
+# category, the line and paragraph separators, and the three no-break spaces.
+# Every character below is built from its code point -- none is typed literally.
+_STRIPPED_CATEGORIES: Final = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
+_NO_BREAK_SPACE_CODE_POINTS: Final = (0x00A0, 0x202F, 0x2007)
+_NBSP: Final = chr(0x00A0)
+_IDEOGRAPHIC_SPACE: Final = chr(0x3000)
+_ZWSP: Final = chr(0x200B)
+_LINE_SEPARATOR: Final = chr(0x2028)
+
+
+def _is_stripped(char: str) -> bool:
+    return (
+        unicodedata.category(char) in _STRIPPED_CATEGORIES
+        or ord(char) in _NO_BREAK_SPACE_CODE_POINTS
+    )
+
+
+_BMP_STRIPPED_CODE_POINTS: Final = tuple(cp for cp in range(0x10000) if _is_stripped(chr(cp)))
+_BMP_KEPT_CODE_POINTS: Final = tuple(cp for cp in range(0x10000) if not _is_stripped(chr(cp)))
+# The space separators R7 keeps in a cell's interior: Zs minus the no-break three.
+_BMP_KEPT_SPACE_CODE_POINTS: Final = tuple(
+    cp for cp in _BMP_KEPT_CODE_POINTS if unicodedata.category(chr(cp)) == "Zs"
+)
+
+# One representative (or more) per stripped class, with the category the
+# requirement files it under; the test re-checks each against ``unicodedata``.
+_STRIPPED_REPRESENTATIVES: Final = (
+    (0x001B, "Cc"),
+    (0x0085, "Cc"),
+    (0x00AD, "Cf"),
+    (0x200B, "Cf"),
+    (0x200D, "Cf"),
+    (0x200E, "Cf"),
+    (0x202E, "Cf"),
+    (0x2066, "Cf"),
+    (0xFEFF, "Cf"),
+    (0x2028, "Zl"),
+    (0x2029, "Zp"),
+    (0xE000, "Co"),
+    (0x0378, "Cn"),
+    (0xD800, "Cs"),
+    (0x00A0, "Zs"),
+    (0x202F, "Zs"),
+    (0x2007, "Zs"),
+)
+
+# The table for one ``_job()`` whose file_path is supplied by the test: the
+# header, and the row up to (and including) the separator before file_path.
+_BASE_HEADER: Final = (
+    "status     created_at                 document_id  request_id  source_content_id  file_path"
+)
+_BASE_ROW_PREFIX: Final = (
+    "succeeded  2026-09-13T10:00:00+00:00  doc-base     req-base    src-base           "
+)
+
+# A fixed three-job listing and the exact table it must render to. Between them
+# the rows exercise: a cell wider than its header (``status``, ``created_at``,
+# ``document_id``, ``source_content_id``), a header wider than every cell
+# (``request_id`` ties at ten), a missing ``created_at`` (empty string), a
+# missing ``source_content_id`` (``None``), and file paths of three lengths.
+_EXAMPLE_TABLE: Final = (
+    "status      created_at            document_id    request_id  source_content_id    file_path",
+    "succeeded   2026-09-13T10:00:00Z  doc-1          req-aaaa-1  src-1                /d/a.pdf",
+    "processing  -                     doc-22-longer  r2          -                    /b.pdf",
+    "errored     2026-09-14T08:30:00Z  d3             req-3       src-content-id-long  /c",
+)
+
+_EMPTY_TABLE_HEADER: Final = (
+    "status  created_at  document_id  request_id  source_content_id  file_path"
+)
+
+
+def _example_result() -> OcrListJobsResult:
+    return OcrListJobsResult(
+        jobs=[
+            OcrJobEntry(
+                file_path="/d/a.pdf",
+                document_id="doc-1",
+                request_id="req-aaaa-1",
+                status=OcrJobDerivedStatus.SUCCEEDED,
+                chunk_count=3,
+                created_at="2026-09-13T10:00:00Z",
+                source_content_id="src-1",
+                source_s3_key="ocr/src-1",
+            ),
+            OcrJobEntry(
+                file_path="/b.pdf",
+                document_id="doc-22-longer",
+                request_id="r2",
+                status=OcrJobDerivedStatus.PROCESSING,
+                created_at="",
+                source_content_id=None,
+                source_s3_key=None,
+            ),
+            OcrJobEntry(
+                file_path="/c",
+                document_id="d3",
+                request_id="req-3",
+                status=OcrJobDerivedStatus.ERRORED,
+                created_at="2026-09-14T08:30:00Z",
+                source_content_id="src-content-id-long",
+                source_s3_key="ocr/src-3",
+            ),
+        ],
+        total=3,
+    )
+
+
+def _job(**overrides: object) -> OcrJobEntry:
+    """A fully-populated job whose cells contain no spaces, so ``line.split()``
+    recovers a row's cells; *overrides* replace individual fields."""
+    fields: dict[str, object] = {
+        "file_path": "/docs/report.pdf",
+        "document_id": "doc-base",
+        "request_id": "req-base",
+        "status": OcrJobDerivedStatus.SUCCEEDED,
+        "chunk_count": 1,
+        "created_at": "2026-09-13T10:00:00+00:00",
+        "source_content_id": "src-base",
+        "source_s3_key": "ocr/src-base",
+    }
+    return OcrJobEntry.model_validate({**fields, **overrides})
+
+
+def _result(*jobs: OcrJobEntry) -> OcrListJobsResult:
+    return OcrListJobsResult(jobs=list(jobs), total=len(jobs))
+
+
+class TestRenderJobTable:
+    """``render_job_table``: the pure renderer behind the default ``ocr list``
+    output -- header line first, then one line per job (R3-R8)."""
+
+    def test_fixed_example_renders_exact_lines(self) -> None:
+        # R3 (header + one line per job, result order), R4 (columns and their
+        # order), R5 (padding, two-space separator, unpadded last column), R6
+        # (both missing spellings render as "-").
+        assert tuple(render_job_table(_example_result())) == _EXAMPLE_TABLE
+
+    def test_header_cells_are_the_column_names_in_order(self) -> None:
+        # R4: the header is exactly the six lowercase names, in this order.
+        header = render_job_table(_result(_job()))[0]
+
+        assert tuple(header.split()) == _TABLE_COLUMNS
+
+    def test_row_cells_follow_the_header_order(self) -> None:
+        # R4: each value sits under its own header, and the two JSON-only
+        # fields (chunk_count, source_s3_key) contribute no cell.
+        job = OcrJobEntry(
+            file_path="FILE",
+            document_id="DOC",
+            request_id="REQ",
+            status=OcrJobDerivedStatus.ERRORED,
+            chunk_count=7777,
+            created_at="CREATED",
+            source_content_id="SRC",
+            source_s3_key="S3KEY",
+        )
+
+        lines = render_job_table(_result(job))
+
+        assert lines[1].split() == ["errored", "CREATED", "DOC", "REQ", "SRC", "FILE"]
+        assert "S3KEY" not in "".join(lines)
+        assert "7777" not in "".join(lines)
+
+    @pytest.mark.parametrize("status", list(OcrJobDerivedStatus))
+    def test_status_cell_is_the_enum_value(self, status: OcrJobDerivedStatus) -> None:
+        lines = render_job_table(_result(_job(status=status)))
+
+        assert lines[1].split()[0] == status.value
+
+    @pytest.mark.parametrize("job_count", [0, 1, 2, 7])
+    def test_one_line_per_job_plus_the_header(self, job_count: int) -> None:
+        # R3: exactly 1 + N lines, none blank, none carrying its own newline.
+        jobs = [_job(document_id=f"doc-{i}", request_id=f"req-{i}") for i in range(job_count)]
+
+        lines = render_job_table(_result(*jobs))
+
+        assert len(lines) == 1 + job_count
+        assert all(line.strip() for line in lines)
+        assert not any(_LF in line for line in lines)
+
+    def test_total_does_not_add_a_line(self) -> None:
+        # R3: no total line -- a total far from len(jobs) changes nothing.
+        job = _job()
+        honest = OcrListJobsResult(jobs=[job], total=1)
+        inflated = OcrListJobsResult(jobs=[job], total=987654)
+
+        assert render_job_table(inflated) == render_job_table(honest)
+        assert "987654" not in "".join(render_job_table(inflated))
+
+    def test_rows_keep_result_order(self) -> None:
+        # R3: result order, not sorted by any column -- these ids are in an
+        # order no ascending or descending sort of any column reproduces.
+        order = ["doc-m", "doc-z", "doc-a", "doc-q"]
+        jobs = [
+            _job(document_id=doc_id, request_id=f"req-{i}", file_path=f"/{doc_id}.pdf")
+            for i, doc_id in enumerate(order)
+        ]
+
+        lines = render_job_table(_result(*jobs))
+
+        assert [line.split()[2] for line in lines[1:]] == order
+
+    def test_every_column_starts_at_one_offset_across_rows(self) -> None:
+        # R5: left-aligned, padded to the widest cell (header included), two
+        # spaces between columns. The expected offsets are derived here from
+        # the cell texts alone; rows deliberately differ in width per column.
+        rows = [
+            list(_TABLE_COLUMNS),
+            ["succeeded", "2026-09-13T10:00:00+00:00", "d", "request-id-wider", "s", "/a.pdf"],
+            ["unknown", "t", "document-id-wider", "r", "source-content-id-wider", "/bb.pdf"],
+        ]
+        jobs = [
+            OcrJobEntry(
+                status=OcrJobDerivedStatus(row[0]),
+                created_at=row[1],
+                document_id=row[2],
+                request_id=row[3],
+                source_content_id=row[4],
+                file_path=row[5],
+            )
+            for row in rows[1:]
+        ]
+        widths = [max(len(row[col]) for row in rows) for col in range(len(_TABLE_COLUMNS))]
+        offsets = [sum(widths[:col]) + 2 * col for col in range(len(_TABLE_COLUMNS))]
+
+        lines = render_job_table(_result(*jobs))
+
+        assert len(lines) == len(rows)
+        for line, row in zip(lines, rows, strict=True):
+            for col, cell in enumerate(row):
+                start = offsets[col]
+                assert line[start : start + len(cell)] == cell, (line, col)
+                if col > 0:
+                    # Exactly the padding plus the two-space separator precede it.
+                    previous_end = offsets[col - 1] + len(row[col - 1])
+                    assert line[previous_end:start] == " " * (start - previous_end), (line, col)
+            # The last column ends the line: no padding after it.
+            assert len(line) == offsets[-1] + len(row[-1]), line
+
+    def test_last_column_is_not_padded_and_no_line_has_trailing_whitespace(self) -> None:
+        # R5: file_path cells of very different lengths, one shorter than the
+        # "file_path" header itself; every other cell identical across rows.
+        long_path = "/a/much/longer/path/to/the/document.pdf"
+        lines = render_job_table(_result(_job(file_path=long_path), _job(file_path="/s")))
+
+        assert lines[1].endswith(long_path)
+        assert lines[2].endswith("  /s")
+        assert lines[0].endswith("  file_path")
+        assert len(lines[2]) < len(lines[0]) < len(lines[1])
+        for line in lines:
+            assert line == line.rstrip(), repr(line)
+
+    def test_example_table_has_no_trailing_whitespace(self) -> None:
+        # R5, on rows whose trailing cells are short and whose missing cells
+        # sit mid-row.
+        for line in render_job_table(_example_result()):
+            assert line == line.rstrip(), repr(line)
+
+    @pytest.mark.parametrize(
+        ("field", "missing"),
+        [
+            ("created_at", ""),
+            ("document_id", ""),
+            ("request_id", ""),
+            ("source_content_id", None),
+            ("source_content_id", ""),
+            ("file_path", ""),
+        ],
+    )
+    def test_missing_value_renders_as_a_single_dash(self, field: str, missing: str | None) -> None:
+        # R6: None and the empty string both render as "-", in any column;
+        # the other cells of the row are untouched.
+        expected = ["succeeded", "CREATED", "DOC", "REQ", "SRC", "FILE"]
+        expected[_TABLE_COLUMNS.index(field)] = "-"
+        job = _job(
+            **{
+                "created_at": "CREATED",
+                "document_id": "DOC",
+                "request_id": "REQ",
+                "source_content_id": "SRC",
+                "file_path": "FILE",
+                field: missing,
+            }
+        )
+
+        lines = render_job_table(_result(job))
+
+        assert lines[1].split() == expected
+
+    def test_all_missing_row_renders_exact_lines(self) -> None:
+        # R6 + R5 together: every optional cell missing, last cell included.
+        job = OcrJobEntry(
+            file_path="",
+            document_id="",
+            request_id="",
+            status=OcrJobDerivedStatus.UNKNOWN,
+            created_at="",
+            source_content_id=None,
+        )
+
+        assert render_job_table(_result(job)) == [
+            "status   created_at  document_id  request_id  source_content_id  file_path",
+            "unknown  -           -            -           -                  -",
+        ]
+
+    def test_newline_and_tab_in_file_path_keep_one_line_per_job(self) -> None:
+        # R7: the stripped characters are removed, not replaced.
+        dirty = _job(file_path="/dir" + _LF + "na" + _TAB + "me.pdf")
+        clean = _job(document_id="doc-2", request_id="req-2", file_path="/other.pdf")
+
+        lines = render_job_table(_result(dirty, clean))
+
+        assert len(lines) == 3
+        assert len(_LF.join(lines).splitlines()) == 3
+        assert lines[1].split()[-1] == "/dirname.pdf"
+        assert lines[2].split()[-1] == "/other.pdf"
+
+    @pytest.mark.parametrize("field", _TEXT_COLUMNS)
+    def test_every_non_printing_character_is_stripped_from_every_text_column(
+        self, field: str
+    ) -> None:
+        # R7 for each C0 / DEL / C1 code point, in each text column. The dirty
+        # cell is the widest in its column, so a renderer that measured width
+        # before stripping would misalign and fail the equality with the clean
+        # rendering (whose exact form test_fixed_example pins).
+        narrow = _job(**{field: "ab"})
+        wide = _job(**{field: "abcdefghijklmnopqrstuvwxyz"})
+        clean_lines = render_job_table(_result(wide, narrow))
+        assert len(clean_lines) == 3
+
+        for code_point in _NON_PRINTING_CODE_POINTS:
+            dirty_value = (
+                chr(code_point)
+                + "abcdefghijklm"
+                + chr(code_point) * 2
+                + "nopqrstuvwxyz"
+                + chr(code_point)
+            )
+            lines = render_job_table(_result(_job(**{field: dirty_value}), narrow))
+
+            label = f"U+{code_point:04X} in {field}"
+            assert lines == clean_lines, label
+            assert not _NON_PRINTING.intersection("".join(lines)), label
+
+    def test_mixed_non_printing_run_is_stripped(self) -> None:
+        # R7: CR, LF, tab, ESC, DEL, NEL (U+0085) and U+009F together.
+        noise = "".join(chr(cp) for cp in (13, 10, 9, 0x1B, 0x7F, 0x85, 0x9F))
+        job = _job(
+            document_id="doc" + noise + "-1",
+            request_id=noise + "req-1",
+            source_content_id="src-1" + noise,
+            file_path="/a" + noise + ".pdf",
+        )
+
+        lines = render_job_table(_result(job))
+
+        assert len(lines) == 2
+        assert lines[1].split() == [
+            "succeeded",
+            "2026-09-13T10:00:00+00:00",
+            "doc-1",
+            "req-1",
+            "src-1",
+            "/a.pdf",
+        ]
+        assert not _NON_PRINTING.intersection("".join(lines))
+
+    def test_printable_non_ascii_text_is_kept(self) -> None:
+        # R7 strips non-printing characters only: a printable letter above the
+        # C1 block (here U+00E9) survives.
+        path = "/caf" + chr(0xE9) + ".pdf"
+
+        lines = render_job_table(_result(_job(file_path=path)))
+
+        assert lines[1].split()[-1] == path
+
+    def test_requirement_sets_are_what_the_tests_assume(self) -> None:
+        # Guards on the test's own derivation: were these to drift (a Unicode
+        # data change, an edit to the tables above), the sweeps below would
+        # silently cover less than they claim.
+        for code_point, category in _STRIPPED_REPRESENTATIVES:
+            assert unicodedata.category(chr(code_point)) == category, f"U+{code_point:04X}"
+            assert code_point in _BMP_STRIPPED_CODE_POINTS, f"U+{code_point:04X}"
+        assert {unicodedata.category(chr(cp)) for cp in _BMP_STRIPPED_CODE_POINTS} == {
+            *_STRIPPED_CATEGORIES,
+            "Zs",
+        }
+        assert [
+            cp for cp in _BMP_STRIPPED_CODE_POINTS if unicodedata.category(chr(cp)) == "Zs"
+        ] == sorted(_NO_BREAK_SPACE_CODE_POINTS)
+        assert set(_BMP_KEPT_SPACE_CODE_POINTS) == {
+            0x0020,
+            0x1680,
+            *range(0x2000, 0x2007),
+            *range(0x2008, 0x200B),
+            0x205F,
+            0x3000,
+        }
+
+    @pytest.mark.parametrize("field", _TEXT_COLUMNS)
+    @pytest.mark.parametrize(
+        "code_point", [code_point for code_point, _category in _STRIPPED_REPRESENTATIVES]
+    )
+    def test_stripped_class_representative_is_removed_from_every_text_column(
+        self, field: str, code_point: int
+    ) -> None:
+        # R7: one representative per class -- Cc, Cf (zero-width, bidi, soft
+        # hyphen, BOM), Zl, Zp, Co, Cn, a lone surrogate (Cs), and each of the
+        # three no-break spaces -- leading, interior and trailing, in each text
+        # column. Deleted, not replaced: the row equals the clean row.
+        char = chr(code_point)
+        dirty = _job(**{field: char + "abc" + char * 2 + "def" + char})
+        clean = _job(**{field: "abcdef"})
+
+        lines = render_job_table(_result(dirty))
+
+        assert lines == render_job_table(_result(clean))
+        assert lines[1].split()[_TABLE_COLUMNS.index(field)] == "abcdef"
+        assert not any(_is_stripped(ch) for ch in "".join(lines))
+
+    def test_every_stripped_bmp_code_point_is_removed_from_file_path(self) -> None:
+        # R7 sweep: the stripped set is derived above from ``unicodedata`` and
+        # the three named no-break spaces -- the requirement's own definition.
+        clean_lines = render_job_table(_result(_job(file_path="/dir/name.pdf")))
+        assert clean_lines == [_BASE_HEADER, _BASE_ROW_PREFIX + "/dir/name.pdf"]
+        assert len(_BMP_STRIPPED_CODE_POINTS) > 9000
+
+        survivors = []
+        for code_point in _BMP_STRIPPED_CODE_POINTS:
+            char = chr(code_point)
+            job = _job(file_path="/dir/" + char + "na" + char + "me.pdf")
+            if render_job_table(_result(job)) != clean_lines:
+                survivors.append(f"U+{code_point:04X}")
+
+        assert survivors == []
+
+    def test_every_other_bmp_code_point_is_kept_in_a_cell_interior(self) -> None:
+        # R7's converse: nothing outside the stripped set is removed from
+        # between two letters -- every kept space separator included.
+        lost = []
+        for code_point in _BMP_KEPT_CODE_POINTS:
+            path = "/a" + chr(code_point) + "b.pdf"
+            lines = render_job_table(_result(_job(file_path=path)))
+            if lines != [_BASE_HEADER, _BASE_ROW_PREFIX + path]:
+                lost.append(f"U+{code_point:04X}")
+
+        assert lost == []
+
+    @pytest.mark.parametrize("code_point", _BMP_KEPT_SPACE_CODE_POINTS)
+    def test_kept_space_separator_survives_between_letters(self, code_point: int) -> None:
+        # R7: U+0020, U+3000 and the other kept Zs code points stay in a cell's
+        # interior -- in the last column and in a padded middle column alike.
+        space = chr(code_point)
+        path = "/my" + space + "docs/a" + space + "b.pdf"
+        document_id = "d" + space + "x" + space + "y"
+
+        lines = render_job_table(_result(_job(file_path=path, document_id=document_id)))
+
+        assert lines == [
+            _BASE_HEADER,
+            "succeeded  2026-09-13T10:00:00+00:00  "
+            + document_id
+            + "        req-base    src-base           "
+            + path,
+        ]
+
+    @pytest.mark.parametrize("field", _TEXT_COLUMNS)
+    @pytest.mark.parametrize("code_point", _NO_BREAK_SPACE_CODE_POINTS)
+    def test_no_break_space_is_removed_from_a_cell_interior(
+        self, field: str, code_point: int
+    ) -> None:
+        # R7 (amended): "a" + U+00A0 + "b" renders "ab" -- likewise U+202F and
+        # U+2007 -- in every text column.
+        job = _job(**{field: "a" + chr(code_point) + "b"})
+
+        lines = render_job_table(_result(job))
+
+        assert lines[1].split()[_TABLE_COLUMNS.index(field)] == "ab"
+        assert lines == render_job_table(_result(_job(**{field: "ab"})))
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            " ",
+            "    ",
+            _NBSP,
+            " " + _NBSP + " ",
+            _IDEOGRAPHIC_SPACE,
+            " " + _IDEOGRAPHIC_SPACE + chr(0x2003),
+            " " + _ZWSP + " ",
+            " " + _LINE_SEPARATOR,
+        ],
+    )
+    def test_trailing_whitespace_on_file_path_is_trimmed(self, tail: str) -> None:
+        # R5: the value is shown without its trailing whitespace of any kind;
+        # the interior space stays.
+        lines = render_job_table(_result(_job(file_path="/docs/my report.pdf" + tail)))
+
+        assert lines == [_BASE_HEADER, _BASE_ROW_PREFIX + "/docs/my report.pdf"]
+
+    @pytest.mark.parametrize(
+        "file_path",
+        [
+            " ",
+            "     ",
+            _NBSP,
+            _IDEOGRAPHIC_SPACE,
+            " " + _NBSP + _IDEOGRAPHIC_SPACE,
+            " " + _ZWSP + " ",
+            _TAB + " " + _LF,
+        ],
+    )
+    def test_whitespace_only_file_path_renders_as_a_dash(self, file_path: str) -> None:
+        # R6 ordering: strip, then substitute -- and no trailing whitespace is
+        # left behind in place of the missing cell.
+        lines = render_job_table(_result(_job(file_path=file_path)))
+
+        assert lines == [_BASE_HEADER, _BASE_ROW_PREFIX + "-"]
+
+    @pytest.mark.parametrize("field", _TEXT_COLUMNS)
+    @pytest.mark.parametrize(
+        "value",
+        [
+            _ZWSP,
+            _LF + _TAB,
+            _LINE_SEPARATOR + chr(0x2029),
+            chr(0xFEFF) + chr(0x202E) + chr(0x00AD),
+            chr(0xE000) + chr(0x0378),
+            _NBSP,
+            chr(0x202F) + chr(0x2007) + _NBSP,
+        ],
+    )
+    def test_cell_of_only_stripped_characters_renders_as_a_dash(
+        self, field: str, value: str
+    ) -> None:
+        # R6 ordering: a cell that is empty only after stripping is missing.
+        lines = render_job_table(_result(_job(**{field: value})))
+
+        assert lines[1].split()[_TABLE_COLUMNS.index(field)] == "-"
+        assert lines == render_job_table(_result(_job(**{field: ""})))
+
+    @pytest.mark.parametrize("field", _TEXT_COLUMNS[:-1])
+    @pytest.mark.parametrize(
+        "padding_code_point", [0x200B, 0x00AD, 0x2028, 0xE000, 0x001B, *_NO_BREAK_SPACE_CODE_POINTS]
+    )
+    def test_removed_characters_do_not_widen_a_column(
+        self, field: str, padding_code_point: int
+    ) -> None:
+        # Width is measured after stripping: forty removed characters around
+        # an "x" leave the column exactly as wide as a bare "x" does.
+        padding = chr(padding_code_point) * 20
+        padded = _job(**{field: padding + "x" + padding})
+        other = _job(document_id="doc-2", request_id="req-2")
+
+        lines = render_job_table(_result(padded, other))
+
+        assert lines == render_job_table(_result(_job(**{field: "x"}), other))
+
+    def test_padded_document_id_renders_exact_lines(self) -> None:
+        # The same clause as exact text: the document_id column stays at its
+        # header's width (11), not the 41 characters the raw value holds.
+        document_id = "x" + _ZWSP * 20 + _NBSP * 20
+
+        lines = render_job_table(_result(_job(document_id=document_id, file_path="/a.pdf")))
+
+        assert lines == [
+            _BASE_HEADER,
+            "succeeded  2026-09-13T10:00:00+00:00  x            "
+            + "req-base    src-base           /a.pdf",
+        ]
+
+    def test_empty_result_is_the_header_line_only(self) -> None:
+        # R8.
+        assert render_job_table(OcrListJobsResult(jobs=[], total=0)) == [_EMPTY_TABLE_HEADER]
+
+
+class TestListTableOutput:
+    """``ocr list`` prints the text table by default; ``--json`` prints the
+    result object as JSON, as ``list`` always did (R2, R3, R8, R9)."""
+
+    @staticmethod
+    def _invoke(cli_runner: CliRunner, list_result: OcrListJobsResult, argv: list[str]):
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = _async_result(list_result)
+            result = cli_runner.invoke(main, argv)
+        return result, mock_start
+
+    def test_default_stdout_is_exactly_the_table(self, cli_runner: CliRunner) -> None:
+        # R3: header, one line per job in result order, and nothing else --
+        # no total line, no blank line, one terminating newline.
+        result, _ = self._invoke(cli_runner, _example_result(), ["list"])
+
+        assert result.exit_code == 0
+        assert result.stdout == _LF.join(_EXAMPLE_TABLE) + _LF
+
+    def test_default_stdout_is_not_the_json_form(self, cli_runner: CliRunner) -> None:
+        # R2/R3: the default moved off JSON.
+        result, _ = self._invoke(cli_runner, _example_result(), ["list"])
+
+        assert result.exit_code == 0
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(result.stdout)
+        assert '"jobs"' not in result.stdout
+        assert '"total"' not in result.stdout
+
+    def test_default_empty_result_prints_header_only_and_exits_zero(
+        self, cli_runner: CliRunner
+    ) -> None:
+        # R8.
+        result, _ = self._invoke(cli_runner, OcrListJobsResult(jobs=[], total=0), ["list"])
+
+        assert result.exit_code == 0
+        assert result.stdout == _EMPTY_TABLE_HEADER + _LF
+
+    def test_default_keeps_one_line_per_job_when_a_path_has_newline_and_tab(
+        self, cli_runner: CliRunner
+    ) -> None:
+        # R7 end to end: stdout holds exactly 1 + N newline characters.
+        jobs = _result(
+            _job(file_path="/dir" + _LF + "na" + _TAB + "me.pdf"),
+            _job(document_id="doc-2", request_id="req-2", file_path="/x" + chr(13) + ".pdf"),
+        )
+
+        result, _ = self._invoke(cli_runner, jobs, ["list"])
+
+        assert result.exit_code == 0
+        assert result.stdout.count(_LF) == 3
+        assert result.stdout.endswith(_LF)
+        assert not _NON_PRINTING.intersection(result.stdout.replace(_LF, ""))
+        rows = result.stdout.split(_LF)
+        assert rows[1].split()[-1] == "/dirname.pdf"
+        assert rows[2].split()[-1] == "/x.pdf"
+
+    def test_json_prints_the_result_object_with_request_id(self, cli_runner: CliRunner) -> None:
+        # R2: the whole OcrListJobsResult, every field of every job, each job
+        # now carrying request_id; chunk_count and source_s3_key live here.
+        result, _ = self._invoke(cli_runner, _example_result(), ["list", "--json"])
+
+        assert result.exit_code == 0
+        assert json.loads(result.stdout) == {
+            "jobs": [
+                {
+                    "file_path": "/d/a.pdf",
+                    "document_id": "doc-1",
+                    "request_id": "req-aaaa-1",
+                    "status": "succeeded",
+                    "chunk_count": 3,
+                    "created_at": "2026-09-13T10:00:00Z",
+                    "source_content_id": "src-1",
+                    "source_s3_key": "ocr/src-1",
+                },
+                {
+                    "file_path": "/b.pdf",
+                    "document_id": "doc-22-longer",
+                    "request_id": "r2",
+                    "status": "processing",
+                    "chunk_count": 1,
+                    "created_at": "",
+                    "source_content_id": None,
+                    "source_s3_key": None,
+                },
+                {
+                    "file_path": "/c",
+                    "document_id": "d3",
+                    "request_id": "req-3",
+                    "status": "errored",
+                    "chunk_count": 1,
+                    "created_at": "2026-09-14T08:30:00Z",
+                    "source_content_id": "src-content-id-long",
+                    "source_s3_key": "ocr/src-3",
+                },
+            ],
+            "total": 3,
+        }
+
+    def test_json_does_not_print_the_table(self, cli_runner: CliRunner) -> None:
+        # R2: --json is JSON alone -- no table header rides along.
+        result, _ = self._invoke(cli_runner, _example_result(), ["list", "--json"])
+
+        assert result.exit_code == 0
+        assert _EXAMPLE_TABLE[0] not in result.stdout
+        assert "source_content_id    file_path" not in result.stdout
+
+    def test_json_keeps_non_printing_characters_as_data(self, cli_runner: CliRunner) -> None:
+        # R7 strips table cells only; R2's JSON is the unaltered result.
+        path = "/dir" + _LF + "na" + _TAB + "me.pdf"
+
+        result, _ = self._invoke(cli_runner, _result(_job(file_path=path)), ["list", "--json"])
+
+        assert result.exit_code == 0
+        assert json.loads(result.stdout)["jobs"][0]["file_path"] == path
+
+    def test_json_keeps_separators_no_break_and_trailing_spaces_as_data(
+        self, cli_runner: CliRunner
+    ) -> None:
+        # R4: --json is neither stripped nor trimmed -- U+2028, U+00A0, a
+        # zero-width space and a trailing space all arrive as stored.
+        path = "/a" + _LINE_SEPARATOR + "b" + _NBSP + "c.pdf "
+        document_id = "doc" + _ZWSP + "-1" + _NBSP
+        job = _job(file_path=path, document_id=document_id)
+
+        result, _ = self._invoke(cli_runner, _result(job), ["list", "--json"])
+
+        assert result.exit_code == 0
+        entry = json.loads(result.stdout)["jobs"][0]
+        assert entry["file_path"] == path
+        assert entry["document_id"] == document_id
+
+    def test_default_keeps_one_line_per_job_when_a_path_has_a_line_separator(
+        self, cli_runner: CliRunner
+    ) -> None:
+        # R7 end to end: U+2028 and U+2029 are line boundaries to
+        # ``str.splitlines`` and to terminals, so they must not reach stdout.
+        jobs = _result(
+            _job(file_path="/dir" + _LINE_SEPARATOR + "name.pdf"),
+            _job(document_id="doc-2", request_id="req-2", file_path="/x" + chr(0x2029) + ".pdf"),
+        )
+
+        result, _ = self._invoke(cli_runner, jobs, ["list"])
+
+        assert result.exit_code == 0
+        assert len(result.stdout.splitlines()) == 1 + len(jobs.jobs)
+        rows = result.stdout.splitlines()
+        assert rows[1].split()[-1] == "/dirname.pdf"
+        assert rows[2].split()[-1] == "/x.pdf"
+
+    def test_default_stdout_trims_and_strips_what_json_keeps(self, cli_runner: CliRunner) -> None:
+        # R5 + R7 through the CLI: trailing spaces trimmed, a no-break space
+        # deleted, an interior space kept; exactly these two lines.
+        job = _job(file_path="/docs/my" + _NBSP + " report.pdf  " + _NBSP)
+
+        result, _ = self._invoke(cli_runner, _result(job), ["list"])
+
+        assert result.exit_code == 0
+        assert result.stdout == (
+            _BASE_HEADER + _LF + _BASE_ROW_PREFIX + "/docs/my report.pdf" + _LF
+        )
+
+    @pytest.mark.parametrize(
+        ("argv", "scope", "limit", "status_filter"),
+        [
+            (["list", "--json"], OcrMarkScope.UNMARKED, 50, ""),
+            (["list", "marked", "--json"], OcrMarkScope.MARKED, 50, ""),
+            (["list", "--json", "all"], OcrMarkScope.ALL, 50, ""),
+            (
+                ["list", "all", "--limit", "5", "--status", "succeeded", "--json"],
+                OcrMarkScope.ALL,
+                5,
+                "succeeded",
+            ),
+            (
+                ["list", "--json", "--limit", "10", "--status", "errored"],
+                OcrMarkScope.UNMARKED,
+                10,
+                "errored",
+            ),
+        ],
+    )
+    def test_json_flag_leaves_the_workflow_input_unchanged(
+        self,
+        cli_runner: CliRunner,
+        argv: list[str],
+        scope: OcrMarkScope,
+        limit: int,
+        status_filter: str,
+    ) -> None:
+        # R9: --json selects the rendering only.
+        result, mock_start = self._invoke(cli_runner, OcrListJobsResult(jobs=[], total=0), argv)
+
+        assert result.exit_code == 0
+        assert json.loads(result.stdout) == {"jobs": [], "total": 0}
+        call_args, call_kwargs = mock_start.call_args
+        assert call_args[0] == "OcrListJobsWorkflow"
+        wf_input = call_args[1]
+        assert wf_input.mark_scope is scope
+        assert wf_input.limit == limit
+        assert wf_input.status_filter == status_filter
+        assert call_kwargs["workflow_id"].startswith("ocr-list-")
+
+    @pytest.mark.parametrize("argv", [["list"], ["list", "--json"]])
+    def test_error_exits_with_infrastructure_code_in_both_modes(
+        self, cli_runner: CliRunner, argv: list[str]
+    ) -> None:
+        # R9: a failed listing prints neither a table header nor JSON.
+        with patch("ocr.cli._start_and_wait") as mock_start:
+            mock_start.side_effect = RuntimeError("boom")
+            result = cli_runner.invoke(main, argv)
+
+        assert result.exit_code == EXIT_INFRASTRUCTURE_ERROR
+        assert "Error: boom" in result.output
+        assert "document_id" not in result.stdout
+        assert '"jobs"' not in result.stdout
+
+    def test_unknown_keyword_with_json_is_still_a_usage_error(self, cli_runner: CliRunner) -> None:
+        # R9.
+        result, mock_start = self._invoke(
+            cli_runner, OcrListJobsResult(jobs=[], total=0), ["list", "bogus", "--json"]
+        )
+
+        assert result.exit_code == 2
+        mock_start.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
